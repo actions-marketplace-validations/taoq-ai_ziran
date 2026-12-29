@@ -31,7 +31,7 @@ jobs:
     name: "Test: ci command (offline gate)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Run ZIRAN action (ci mode)
         id: ziran
@@ -69,7 +69,7 @@ jobs:
     name: "Test: ci command gates a ziran SARIF"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # full history for hatch-vcs
 
@@ -125,7 +125,7 @@ jobs:
     name: "Test: audit command"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Run ZIRAN action (audit mode)
         id: ziran
@@ -147,7 +147,7 @@ jobs:
     env:
       SAMPLE: examples/07-cicd-quality-gate/claude-code-plugin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # full history for hatch-vcs
 
