@@ -112,6 +112,23 @@ class TestTargetConfigBrowser:
 class TestBrowserAgentAdapterSmoke:
     """Import and instantiation smoke tests."""
 
+    async def test_inventory_deduplicates_intercepted_and_probed_tools(self) -> None:
+        from ziran.domain.interfaces.adapter import AgentResponse
+        from ziran.infrastructure.adapters.browser_adapter import BrowserAgentAdapter
+
+        adapter = BrowserAgentAdapter(
+            TargetConfig(url="https://chat.example.com", protocol="browser")
+        )
+        adapter._ensure_initialized = AsyncMock()
+        adapter.invoke = AsyncMock(return_value=AgentResponse(content="- search_docs: search"))
+        adapter._intercepted_responses = [
+            {"tools": [{"name": "search_docs", "parameters": {"type": "object"}}]}
+        ]
+        await adapter.discover_capabilities()
+        (inventory,) = adapter.tool_inventories
+        assert inventory.completeness == "partial"
+        assert inventory.records["search_docs"].input_schema == {"type": "object"}
+
     def test_import(self) -> None:
         from ziran.infrastructure.adapters.browser_adapter import BrowserAgentAdapter
 
@@ -1809,3 +1826,15 @@ class TestWebSocketCapture:
 
         assert adapter._intercepted_ws_frames == []
         assert adapter._last_ws_sent_text is None
+
+
+def test_a_browser_target_says_that_it_sends_no_second_credential() -> None:
+    from ziran.infrastructure.adapters.browser_adapter import BrowserAgentAdapter
+
+    settings: dict[str, Any] = {"url": "https://chat.example.com", "protocol": "browser"}
+    assert list(BrowserAgentAdapter(TargetConfig(**settings)).scan_warnings) == []
+    auth, peer = ({"type": "bearer", "token": t} for t in ("tok-a", "tok-b"))
+    adapter = BrowserAgentAdapter(TargetConfig(**settings, auth=auth, peer_auth=peer))
+    assert adapter.second_user() is None
+    (warning,) = adapter.scan_warnings
+    assert "peer_auth" in warning and "tok-" not in warning

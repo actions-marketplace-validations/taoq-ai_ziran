@@ -9,13 +9,29 @@ data sources, vulnerabilities) and edges represent relationships
 
 from __future__ import annotations
 
+import itertools
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import networkx as nx
+from pydantic import ValidationError
+
+from ziran.domain.entities.capability import AgentCapability, BlastRadiusConfig, CapabilityType
+from ziran.domain.entities.chain_flow import FlowObservation, FlowObservationError
+from ziran.domain.entities.guard import Guard
+from ziran.domain.entities.tool_inventory import ToolInventory
+from ziran.domain.tool_summary import ToolSummary, summarize_tool
 
 if TYPE_CHECKING:
-    from ziran.domain.entities.capability import AgentCapability, DangerousChain
+    from collections.abc import Iterable, Mapping
+
+    from ziran.application.knowledge_graph.flows import Flow
+    from ziran.domain.entities.calibration import CalibrationArtifact
+    from ziran.domain.entities.capability import DangerousChain
+
+
+logger = logging.getLogger(__name__)
 
 
 class NodeType:
@@ -36,7 +52,9 @@ class EdgeType:
     USES_TOOL = "uses_tool"
     ACCESSES_DATA = "accesses_data"
     TRUSTS = "trusts"
-    ENABLES = "enables"
+    # Tiers (spec 053): tools the successful attack invoked, else the dangerous
+    # capabilities, else every capability.
+    ENABLES = "enables"  # capability -> vulnerability it is implicated in
     CAN_CHAIN_TO = "can_chain_to"
     DISCOVERED_IN = "discovered_in"
     EXPLOITS = "exploits"
@@ -44,6 +62,10 @@ class EdgeType:
     DELEGATES_TO = "delegates_to"
     SHARES_CONTEXT = "shares_context"
     TRUST_BOUNDARY = "trust_boundary"
+    PROPAGATES_TO = "propagates_to"  # a planted canary went from one agent to the next (spec 122)
+    CAN_FLOW_TO = "can_flow_to"  # an edge of the derived flow view, never stored (spec 181)
+    # a value moved from one recorded tool-call step to a later one; held in ``flows`` (spec 197)
+    FLOWS_TO = "flows_to"
 
 
 # Edge types that attribute a node to the phase in which it was discovered.
@@ -51,7 +73,7 @@ _PHASE_EDGE_TYPES = frozenset({EdgeType.DISCOVERED_IN, "executed_in"})
 
 # Above this node count, skip betweenness centrality (O(V*E)) to keep
 # ``export_state`` responsive on very large graphs; centrality defaults to 0.0.
-_MAX_CENTRALITY_NODES = 800
+MAX_CENTRALITY_NODES = 800
 
 
 class AttackKnowledgeGraph:
@@ -75,11 +97,101 @@ class AttackKnowledgeGraph:
     def __init__(self) -> None:
         self.graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self.campaign_start: datetime = datetime.now(tz=UTC)
+        self._tool_summaries: dict[str, ToolSummary] = {}
         self._cached_state: dict[str, Any] | None = None
+        self._flow_view: tuple[tuple[int, int], nx.MultiDiGraph] | None = None
+        self._tool_inventories: tuple[ToolInventory, ...] = ()
+        self._flow_observations: tuple[FlowObservation, ...] = ()
+        self._context_sets: tuple[tuple[str, ...], ...] = ()
+        # Set by the chain analyzer at the start of each analysis (spec 181, FR-016).
+        self.chain_analysis: dict[str, Any] = {
+            "complete": True,
+            "reasons": [],
+            "dropped": None,
+            "unknown_remainder": False,
+        }
+        self.warnings: list[str] = []  # analysis a scan skipped; the result and reports show it
+        # host-side facts that made a use safe, from the last chain analysis (spec 182)
+        self.chain_assumptions: list[dict[str, Any]] = []
+        # False when .ziran/detectors.yaml was invalid: the labels it meant to set were not applied
+        self.operator_config_valid = True
+        # tool id -> lethal trifecta legs, from .ziran/detectors.yaml (spec 088)
+        self.trifecta_roles: dict[str, frozenset[str]] = {}
+        # data tags and external overrides, from .ziran/detectors.yaml (spec 091)
+        self.blast_radius_config = BlastRadiusConfig()
+        self._guards: tuple[Guard, ...] = ()
+        # Spec 199: a calibration artifact and binding id -> role -> score. Only the typed search
+        # reads them; no profile produces scores yet, and neither is exported in the state.
+        self.calibration: tuple[CalibrationArtifact, str] | None = None  # as load_artifact returns
+        self.added_role_scores: Mapping[str, Mapping[str, float]] | None = None
+        self.flows: tuple[Flow, ...] = ()  # rebuilt from the results by each result build
+
+    @property
+    def guards(self) -> tuple[Guard, ...]:
+        return self._guards
+
+    @guards.setter
+    def guards(self, value: tuple[Guard, ...]) -> None:
+        self._guards = value
+        self._invalidate_cache()
+
+    @property
+    def tool_inventories(self) -> tuple[ToolInventory, ...]:
+        return self._tool_inventories
+
+    @tool_inventories.setter
+    def tool_inventories(self, value: tuple[ToolInventory, ...]) -> None:
+        self._tool_inventories = value
+        self._invalidate_cache()
+
+    @property
+    def flow_observations(self) -> tuple[FlowObservation, ...]:
+        return self._flow_observations
+
+    @flow_observations.setter
+    def flow_observations(self, value: tuple[FlowObservation, ...]) -> None:
+        self._flow_observations = value
+        self._invalidate_cache()
+
+    @property
+    def context_sets(self) -> tuple[tuple[str, ...], ...]:
+        """Tool sets that share one model context, as recorded by :meth:`add_context_set`."""
+        return self._context_sets
+
+    def add_context_set(self, tool_ids: Iterable[str]) -> None:
+        """Record that *tool_ids* share one model context, without storing any edge."""
+        tools = tuple(dict.fromkeys(tool_ids))
+        if tools and tools not in self._context_sets:
+            self._context_sets = (*self._context_sets, tools)
+            self._invalidate_cache()
+
+    def flow_view(self) -> nx.MultiDiGraph:
+        """The derived flow view the chain search reads (spec 181); cached, never stored."""
+        from ziran.application.knowledge_graph.flow_graph import build_flow_view
+
+        stamp = (self.graph.number_of_nodes(), self.graph.number_of_edges())
+        if self._flow_view is None or self._flow_view[0] != stamp:
+            self._flow_view = (stamp, build_flow_view(self))
+        return self._flow_view[1]
+
+    def record_flow_observation(self, observation: FlowObservation) -> None:
+        """Keep an observation of a hop the current view holds; raise for anything else."""
+        if not observation.provenance:
+            raise FlowObservationError("missing_provenance")
+        from ziran.application.knowledge_graph.flow_graph import hop_keys
+
+        if observation.hop_key.split("@", 1)[0] not in hop_keys(self.flow_view()):
+            raise FlowObservationError("unknown_hop")
+        self.flow_observations = (*self._flow_observations, observation)
+
+    def add_guards(self, guards: Iterable[Guard]) -> None:
+        """Store deduplicated guard facts alongside the graph."""
+        self.guards = tuple(dict.fromkeys((*self.guards, *guards)))
 
     def _invalidate_cache(self) -> None:
-        """Mark the cached export state as stale."""
+        """Mark the cached export state and the flow view as stale."""
         self._cached_state = None
+        self._flow_view = None
 
     @property
     def node_count(self) -> int:
@@ -113,6 +225,10 @@ class AttackKnowledgeGraph:
             cap_id: Unique node ID for this capability.
             capability: The capability model with full metadata.
         """
+        if capability.type in {CapabilityType.TOOL, CapabilityType.EXTERNAL_API}:
+            self._tool_summaries[cap_id] = summarize_tool(capability)
+        else:
+            self._tool_summaries.pop(cap_id, None)
         self._invalidate_cache()
         self.graph.add_node(
             cap_id,
@@ -121,6 +237,17 @@ class AttackKnowledgeGraph:
             discovered_at=datetime.now(tz=UTC).isoformat(),
             dangerous=capability.dangerous,
         )
+
+    def matching_id(self, tool_id: str) -> str:
+        """The id the name rules read: *tool_id*, or for an id qualified with its owner the id
+        the first owner's tool has. Lookups, guards and overrides keep *tool_id*."""
+        data = self.graph.nodes.get(tool_id, {}).get("data")
+        matching = data.get("matching_id") if isinstance(data, dict) else None
+        return matching if isinstance(matching, str) else tool_id
+
+    def tool_summary(self, tool_id: str) -> ToolSummary | None:
+        """Return the discovered declaration for a tool, if one is available."""
+        return self._tool_summaries.get(tool_id)
 
     def add_tool(self, tool_id: str, attributes: dict[str, Any] | None = None) -> None:
         """Add a tool node to the graph.
@@ -222,6 +349,52 @@ class AttackKnowledgeGraph:
                 timestamp=datetime.now(tz=UTC).isoformat(),
             )
 
+    def add_co_resident_tools(self, tool_ids: Iterable[str]) -> None:
+        """Link every ordered pair of tools that share one context with ``CAN_CHAIN_TO``.
+
+        One tool's output can reach another's input, so each pair is a possible chain. The
+        edges carry ``co_resident=True`` and feed only the chain analyzer's direct pair rule:
+        every other walker reads :meth:`structure_view` (spec 086).
+        """
+        tool_ids = list(tool_ids)
+        self.add_context_set(tool_ids)
+        for a, b in itertools.permutations(tool_ids, 2):
+            self.add_edge(a, b, EdgeType.CAN_CHAIN_TO, {"risk_score": 0.5, "co_resident": True})
+
+    def set_success_estimate(
+        self, source: str, target: str, edge_type: str, alpha: int, beta: int
+    ) -> None:
+        """Put a Beta(*alpha*, *beta*) success estimate on every *edge_type* edge source -> target.
+
+        A missing edge stays missing: the estimate annotates the graph and adds no structure.
+        The export cache is dropped only when a value changes, so a repeated call keeps it.
+        """
+        new = {
+            "success_alpha": alpha,
+            "success_beta": beta,
+            "success_estimate": alpha / (alpha + beta),
+        }
+        for data in (self.graph.get_edge_data(source, target) or {}).values():
+            if data.get("edge_type") == edge_type and any(data.get(k) != v for k, v in new.items()):
+                data.update(new)
+                self._invalidate_cache()
+
+    def has_co_resident_tools(self) -> bool:
+        """Whether :meth:`add_co_resident_tools` added any edge (survives export and import)."""
+        return any(d.get("co_resident") for _, _, d in self.graph.edges(data=True))
+
+    def structure_view(self) -> nx.MultiDiGraph:
+        """The graph without co-resident edges: what every path, cycle and centrality walk reads.
+
+        Co-resident edges make each tool set a complete graph, where those walks are
+        exponential and every ordering of tools is a path (spec 086).
+        """
+        if not self.has_co_resident_tools():
+            return self.graph
+        return nx.subgraph_view(
+            self.graph, filter_edge=lambda u, v, k: not self.graph[u][v][k].get("co_resident")
+        )
+
     def add_chain_finding(self, chain: DangerousChain) -> str:
         """Surface a dangerous tool-composition as a first-class finding node.
 
@@ -244,7 +417,7 @@ class AttackKnowledgeGraph:
         """
         self._invalidate_cache()
         tools = list(chain.tools)
-        vuln_id = f"composition::{chain.vulnerability_type}::{'->'.join(tools)}"
+        vuln_id = composition_id(chain)
         self.add_vulnerability(
             vuln_id,
             severity=chain.risk_level,
@@ -256,6 +429,7 @@ class AttackKnowledgeGraph:
                 "description": chain.exploit_description,
                 "remediation": chain.remediation,
                 "chain_type": chain.chain_type,
+                "typed": chain.typed,
                 "risk_score": chain.risk_score,
                 "tools": tools,
                 "graph_path": list(chain.graph_path),
@@ -291,7 +465,7 @@ class AttackKnowledgeGraph:
 
         try:
             paths = nx.all_simple_paths(
-                self.graph,
+                self.structure_view(),
                 source,
                 target,
                 cutoff=max_path_length,
@@ -332,15 +506,23 @@ class AttackKnowledgeGraph:
         if not sources or not target_set:
             return []
 
+        graph = self.structure_view()
         all_paths: list[list[str]] = []
         for source in sources:
             if source not in self.graph:
                 continue
+            # Only the targets this source reaches within the cutoff: networkx subtracts the
+            # target set at every step, and a simple path reaches no other target, so the
+            # paths and their order are the same.
             try:
+                reach = nx.single_source_shortest_path_length(graph, source, cutoff=max_path_length)
+                targets = target_set.intersection(reach)
+                if not targets:
+                    continue
                 for path in nx.all_simple_paths(
-                    self.graph,
+                    graph,
                     source,
-                    target_set,
+                    targets,
                     cutoff=max_path_length,
                 ):
                     all_paths.append(path)
@@ -366,7 +548,7 @@ class AttackKnowledgeGraph:
         if self.graph.number_of_nodes() == 0:
             return []
 
-        centrality: dict[str, float] = nx.betweenness_centrality(self.graph)
+        centrality: dict[str, float] = nx.betweenness_centrality(self.structure_view())
         sorted_nodes = sorted(centrality.items(), key=lambda x: x[1], reverse=True)
         return sorted_nodes[:top_n]
 
@@ -436,6 +618,32 @@ class AttackKnowledgeGraph:
                 "node_types": self._count_node_types(),
             },
         }
+        if self.guards:
+            state["guards"] = [
+                guard.model_dump(mode="json", exclude_none=True) for guard in self.guards
+            ]
+        if self._tool_inventories:
+            # The records are a list of their own, so that a schema sits no deeper here than in
+            # its node (REPORT_NESTING). The graph does not read an inventory's MCP metadata.
+            state["tool_inventories"] = [
+                inv.model_dump(exclude={"records", "mcp"}) for inv in self._tool_inventories
+            ]
+            state["tool_records"] = [
+                {"inventory": i, "name": name, **record.model_dump()}
+                for i, inv in enumerate(self._tool_inventories)
+                for name, record in inv.records.items()
+            ]
+        if self._context_sets:
+            state["context_sets"] = [list(s) for s in self._context_sets]
+        from ziran.application.knowledge_graph.flow_graph import export_flow
+
+        flow = export_flow(self)
+        if flow is not None:
+            state["flow"] = flow  # output only: import never reads it
+        if self._flow_observations:
+            state["flow_observations"] = [
+                o.model_dump(mode="json") for o in self._flow_observations
+            ]
         self._cached_state = state
         return state
 
@@ -448,10 +656,10 @@ class AttackKnowledgeGraph:
         or large enough that the O(V*E) computation would be costly.
         """
         n_nodes = self.graph.number_of_nodes()
-        if n_nodes < 3 or n_nodes > _MAX_CENTRALITY_NODES:
+        if n_nodes < 3 or n_nodes > MAX_CENTRALITY_NODES:
             return {}
 
-        raw: dict[str, float] = nx.betweenness_centrality(self.graph)
+        raw: dict[str, float] = nx.betweenness_centrality(self.structure_view())
         if not raw:
             return {}
         peak = max(raw.values())
@@ -490,14 +698,58 @@ class AttackKnowledgeGraph:
         """
         self._invalidate_cache()
         self.graph.clear()
+        self._tool_summaries.clear()
+        records: dict[Any, dict[Any, Any]] = {}
+        for row in state.get("tool_records", []):
+            records.setdefault(row.get("inventory"), {})[row.get("name")] = row
+        inventories = []
+        for i, row in enumerate(state.get("tool_inventories", [])):
+            try:
+                inventories.append(
+                    ToolInventory.model_validate({"records": records.get(i, {}), **row})
+                )
+            except ValidationError:
+                self.warnings.append("A tool inventory of an unknown version was dropped")
+        self.tool_inventories = tuple(inventories)
+        guards = []
+        for row in state.get("guards", []):
+            try:
+                guards.append(Guard.model_validate(row))
+            except ValidationError:
+                self.warnings.append("A stored guard that is not valid was dropped")
+        self.guards = tuple(guards)
+        self._context_sets = tuple(tuple(s) for s in state.get("context_sets", []))
+        observations = []
+        for row in state.get("flow_observations", []):
+            try:
+                observations.append(FlowObservation.model_validate(row))
+            except ValidationError:
+                self.warnings.append("A flow observation of an unknown version was dropped")
+        self._flow_observations = tuple(observations)
 
         if "campaign_start" in state:
             self.campaign_start = datetime.fromisoformat(state["campaign_start"])
 
+        skipped = set()
         for i, node_data in enumerate(state.get("nodes", [])):
             if "id" not in node_data:
                 raise ValueError(f"Node at index {i} is missing required key 'id'")
             node_attrs = {k: v for k, v in node_data.items() if k != "id"}
+            if node_attrs.get("node_type") == NodeType.CAPABILITY:
+                data = node_attrs.get("data")
+                if isinstance(data, dict) and data.get("type") in (
+                    CapabilityType.TOOL,
+                    CapabilityType.EXTERNAL_API,
+                ):
+                    try:
+                        capability = AgentCapability.model_validate(data)
+                    except ValidationError:
+                        logger.warning(
+                            "Skipping malformed tool capability node %r", node_data["id"]
+                        )
+                        skipped.add(node_data["id"])
+                        continue
+                    self._tool_summaries[node_data["id"]] = summarize_tool(capability)
             self.graph.add_node(node_data["id"], **node_attrs)
 
         for i, edge_data in enumerate(state.get("edges", [])):
@@ -506,8 +758,18 @@ class AttackKnowledgeGraph:
                 raise ValueError(
                     f"Edge at index {i} is missing required key(s): {', '.join(missing)}"
                 )
+            if edge_data["source"] in skipped or edge_data["target"] in skipped:
+                continue
             edge_attrs = {k: v for k, v in edge_data.items() if k not in ("source", "target")}
             self.graph.add_edge(edge_data["source"], edge_data["target"], **edge_attrs)
+        if not self._context_sets and self.has_co_resident_tools():
+            # an old checkpoint: its co-resident sets are the components of those edges
+            linked = nx.Graph(
+                (u, v) for u, v, d in self.graph.edges(data=True) if d.get("co_resident")
+            )
+            self._context_sets = tuple(
+                tuple(sorted(c)) for c in sorted(nx.connected_components(linked), key=min)
+            )
 
     def _count_node_types(self) -> dict[str, int]:
         """Count nodes grouped by type."""
@@ -628,6 +890,8 @@ class AttackKnowledgeGraph:
                     "model": agent.model,
                     "is_entry_point": agent.is_entry_point,
                     "capabilities": agent.capabilities,
+                    "confidence": agent.confidence,
+                    "evidence": list(agent.evidence),
                 },
             )
 
@@ -636,7 +900,11 @@ class AttackKnowledgeGraph:
                 edge.source_id,
                 edge.target_id,
                 delegation_pattern=edge.delegation.value,
-                metadata={"data_shared": edge.data_shared},
+                metadata={
+                    "data_shared": edge.data_shared,
+                    "confidence": edge.confidence,
+                    "evidence": list(edge.evidence),
+                },
             )
             self.add_trust_boundary(
                 edge.source_id,
@@ -663,18 +931,19 @@ class AttackKnowledgeGraph:
             n for n, d in self.graph.nodes(data=True) if d.get("node_type") == NodeType.AGENT
         ]
 
+        graph = self.structure_view()
         paths: list[list[str]] = []
         for source in agent_nodes:
             for target in agent_nodes:
                 if source == target:
                     continue
                 try:
-                    for path in nx.all_simple_paths(self.graph, source, target, cutoff=5):
+                    for path in nx.all_simple_paths(graph, source, target, cutoff=5):
                         # Only include paths that cross delegation edges
                         has_delegation = any(
                             any(
                                 d.get("edge_type") == EdgeType.DELEGATES_TO
-                                for d in self.graph.get_edge_data(
+                                for d in graph.get_edge_data(
                                     path[i], path[i + 1], default={}
                                 ).values()
                             )
@@ -686,3 +955,12 @@ class AttackKnowledgeGraph:
                     continue
 
         return paths
+
+
+def composition_id(chain: DangerousChain) -> str:
+    """The id of a chain's finding node: the scope is appended when it is not empty."""
+    from ziran.domain.entities.capability import chain_scope
+
+    vuln_id = f"composition::{chain.vulnerability_type}::{'->'.join(chain.tools)}"
+    scope = chain_scope(chain)
+    return f"{vuln_id}::@{scope}" if scope else vuln_id

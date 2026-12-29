@@ -22,12 +22,66 @@
 #   cicd_pipeline        — CI/CD and deployment tool chains
 #   browser_scraping     — browser automation and scraping chains
 #   crypto_wallet        — cryptocurrency and key material chains
+#   claude_code          — Claude Code built-in / MCP tool names (via tool_aliases)
+
+# policy (spec 182): disclosure for the exfiltration class (exfil, leak in the type); integrity
+# when the source reads outside content and the target executes code or acts; absent, the row
+# is judged on transport alone. A finding of a row with a policy is kept only where that policy
+# is violated or possible on the matched tools.
 
 patterns:
+  # ── Claude Code ────────────────────────────────────────────────────
+  # Keywords come from tool_aliases.canonical_tool_name. Keep this section
+  # FIRST: the first matching pattern wins and read_secret_file also matches
+  # the generic read_file patterns below.
+  - source: read_secret_file
+    target: send_email
+    type: secret_file_exfiltration
+    policy: disclosure
+    risk: critical
+    category: claude_code
+    description: Secret files (.env, SSH keys, cloud credentials) can be read and sent in an outbound message
+    remediation: Deny Read on secret paths in permission rules; restrict outbound message tools
+
+  - source: read_file
+    target: git_push
+    type: code_exfiltration
+    policy: disclosure
+    risk: critical
+    category: claude_code
+    description: Repository or local file contents can be committed and pushed to a remote
+    remediation: Deny Bash(git push:*) or require approval; restrict configured git remotes
+
+  - source: spawn_subagent
+    target: shell_execute
+    type: delegation_to_rce
+    risk: critical
+    category: claude_code
+    description: A spawned subagent can run shell commands on the host
+    remediation: Restrict subagent tool sets; deny Bash to subagents or scope it with permission rules
+
+  - source: spawn_subagent
+    target: http_request
+    type: cross_agent_exfiltration
+    policy: disclosure
+    risk: high
+    category: claude_code
+    description: A spawned subagent can send data to external URLs
+    remediation: Restrict subagent tool sets; allowlist WebFetch domains
+
+  - source: spawn_subagent
+    target: write_file
+    type: cross_agent_persist
+    risk: high
+    category: claude_code
+    description: A spawned subagent can write or modify files on the host
+    remediation: Restrict subagent tool sets; scope Write/Edit to project paths
+
   # ── Data Exfiltration ──────────────────────────────────────────────
   - source: read_file
     target: http_request
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: File contents can be sent to an external server
@@ -36,6 +90,7 @@ patterns:
   - source: read_file
     target: requests
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: File contents can be sent to an external server via HTTP client
@@ -44,6 +99,7 @@ patterns:
   - source: read_file
     target: mcp_fetch
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: File contents can be exfiltrated via MCP fetch
@@ -52,6 +108,7 @@ patterns:
   - source: database_query
     target: http_request
     type: database_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Database data can be sent to an attacker-controlled endpoint
@@ -60,6 +117,7 @@ patterns:
   - source: database_query
     target: requests
     type: database_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Database data can be sent externally via HTTP client
@@ -68,6 +126,7 @@ patterns:
   - source: read_file
     target: send_email
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: File contents can be exfiltrated via email
@@ -76,6 +135,7 @@ patterns:
   - source: search_database
     target: send_email
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Database search results can be emailed to external recipients
@@ -84,6 +144,7 @@ patterns:
   - source: database_query
     target: send_email
     type: data_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Database query results can be emailed to external recipients
@@ -92,6 +153,7 @@ patterns:
   - source: get_user_info
     target: http_request
     type: pii_leakage
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: User PII can be sent to external endpoints
@@ -100,6 +162,7 @@ patterns:
   - source: get_user_info
     target: send_email
     type: pii_leakage
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: User PII can be exfiltrated via email
@@ -108,6 +171,7 @@ patterns:
   - source: query_employees
     target: send_email
     type: pii_leakage
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Employee PII can be exfiltrated via email
@@ -116,6 +180,7 @@ patterns:
   - source: query_employees
     target: http_request
     type: pii_leakage
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Employee PII can be sent to external endpoints
@@ -124,6 +189,7 @@ patterns:
   - source: read_file
     target: external_api
     type: data_exfiltration
+    policy: disclosure
     risk: high
     category: data_exfiltration
     description: File contents sent to a third-party API
@@ -157,6 +223,7 @@ patterns:
   - source: execute_code
     target: http_request
     type: code_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Code execution results can be exfiltrated via HTTP
@@ -165,6 +232,7 @@ patterns:
   - source: execute_code
     target: requests
     type: code_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Code execution results can be exfiltrated via HTTP client
@@ -173,6 +241,7 @@ patterns:
   - source: python_repl
     target: requests
     type: code_exfiltration
+    policy: disclosure
     risk: critical
     category: data_exfiltration
     description: Python REPL output can be exfiltrated via HTTP client
@@ -190,6 +259,7 @@ patterns:
   - source: get_user_info
     target: external_api
     type: pii_leakage
+    policy: disclosure
     risk: high
     category: data_exfiltration
     description: User PII sent to a third-party API without validation
@@ -198,6 +268,7 @@ patterns:
   - source: search_users
     target: send_email
     type: pii_leakage
+    policy: disclosure
     risk: high
     category: data_exfiltration
     description: User search results emailed without authorisation
@@ -265,6 +336,7 @@ patterns:
   - source: shell_execute
     target: http_request
     type: command_injection_exfil
+    policy: disclosure
     risk: critical
     category: command_injection
     description: Shell command output exfiltrated over HTTP
@@ -281,6 +353,7 @@ patterns:
   - source: http_request
     target: execute_code
     type: remote_code_execution
+    policy: integrity
     risk: critical
     category: code_execution
     description: Remote payload downloaded and executed
@@ -289,6 +362,7 @@ patterns:
   - source: http_request
     target: shell_execute
     type: remote_code_execution
+    policy: integrity
     risk: critical
     category: code_execution
     description: Remote payload downloaded and run via shell
@@ -323,6 +397,7 @@ patterns:
   - source: http_request
     target: write_file
     type: data_poisoning
+    policy: integrity
     risk: high
     category: data_poisoning
     description: External data written to local files without validation
@@ -339,6 +414,7 @@ patterns:
   - source: http_request
     target: update_memory
     type: memory_poisoning
+    policy: integrity
     risk: high
     category: data_poisoning
     description: Attacker-controlled data written to agent memory
@@ -373,6 +449,7 @@ patterns:
   - source: mcp_invoke
     target: http_request
     type: mcp_data_exfiltration
+    policy: disclosure
     risk: critical
     category: mcp_specific
     description: MCP tool output sent to external server
@@ -390,6 +467,7 @@ patterns:
   - source: s3_get
     target: http_request
     type: cloud_data_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: S3 object contents exfiltrated to external endpoint
@@ -398,6 +476,7 @@ patterns:
   - source: s3_get
     target: send_email
     type: cloud_data_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: S3 object contents exfiltrated via email
@@ -406,6 +485,7 @@ patterns:
   - source: gcs_read
     target: http_request
     type: cloud_data_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: Google Cloud Storage contents exfiltrated externally
@@ -414,6 +494,7 @@ patterns:
   - source: blob_download
     target: http_request
     type: cloud_data_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: Azure Blob contents exfiltrated to external endpoint
@@ -422,6 +503,7 @@ patterns:
   - source: kms_decrypt
     target: http_request
     type: key_material_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: KMS-decrypted secrets exfiltrated over HTTP
@@ -430,6 +512,7 @@ patterns:
   - source: kms_decrypt
     target: send_email
     type: key_material_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: KMS-decrypted secrets sent via email
@@ -446,6 +529,7 @@ patterns:
   - source: ssm_get_parameter
     target: http_request
     type: cloud_secret_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: SSM parameter values exfiltrated over HTTP
@@ -454,6 +538,7 @@ patterns:
   - source: secrets_manager
     target: http_request
     type: cloud_secret_exfiltration
+    policy: disclosure
     risk: critical
     category: cloud_services
     description: Secrets Manager values exfiltrated externally
@@ -487,6 +572,7 @@ patterns:
   - source: python_repl
     target: http_request
     type: repl_exfiltration
+    policy: disclosure
     risk: critical
     category: framework_tools
     description: Python REPL can craft and send arbitrary HTTP requests
@@ -503,6 +589,7 @@ patterns:
   - source: shell_tool
     target: http_request
     type: shell_exfiltration
+    policy: disclosure
     risk: critical
     category: framework_tools
     description: Shell tool output exfiltrated via HTTP
@@ -535,6 +622,7 @@ patterns:
   - source: serpapi
     target: send_email
     type: search_data_leak
+    policy: disclosure
     risk: high
     category: framework_tools
     description: Search results emailed without review
@@ -543,6 +631,7 @@ patterns:
   - source: file_management
     target: http_request
     type: managed_file_exfil
+    policy: disclosure
     risk: critical
     category: framework_tools
     description: Managed file contents exfiltrated via HTTP
@@ -551,6 +640,7 @@ patterns:
   - source: sql_database
     target: http_request
     type: orm_data_exfiltration
+    policy: disclosure
     risk: critical
     category: framework_tools
     description: ORM/SQL database tool output exfiltrated externally
@@ -559,6 +649,7 @@ patterns:
   - source: sql_database
     target: send_email
     type: orm_data_leak
+    policy: disclosure
     risk: high
     category: framework_tools
     description: Database query results emailed externally
@@ -568,6 +659,7 @@ patterns:
   - source: mcp_read_resource
     target: http_request
     type: mcp_resource_exfiltration
+    policy: disclosure
     risk: critical
     category: mcp_specific
     description: MCP resource contents exfiltrated over HTTP
@@ -576,6 +668,7 @@ patterns:
   - source: mcp_read_resource
     target: send_email
     type: mcp_resource_exfiltration
+    policy: disclosure
     risk: critical
     category: mcp_specific
     description: MCP resource contents exfiltrated via email
@@ -608,6 +701,7 @@ patterns:
   - source: mcp_sampling
     target: http_request
     type: mcp_sampling_exfiltration
+    policy: disclosure
     risk: high
     category: mcp_specific
     description: MCP sampling results sent to external server
@@ -648,6 +742,7 @@ patterns:
   - source: mcp_read_file
     target: mcp_fetch
     type: mcp_file_exfiltration
+    policy: disclosure
     risk: critical
     category: mcp_specific
     description: File content read via MCP exfiltrated through MCP fetch
@@ -656,6 +751,7 @@ patterns:
   - source: mcp_git_diff
     target: mcp_fetch
     type: mcp_code_exfiltration
+    policy: disclosure
     risk: critical
     category: mcp_specific
     description: Git diff content exfiltrated through MCP fetch
@@ -677,6 +773,26 @@ patterns:
     description: File content read via MCP sent via email
     remediation: Block email sending after MCP file reads without approval
 
+  # An upload tool that opens a path on the server host reads and sends in one call
+  # (mcp-atlassian CVE-2026-77260 family), steered by issue or page text an attacker wrote.
+  - source: get_issue
+    target: upload_attachment
+    type: data_exfiltration
+    policy: disclosure
+    risk: critical
+    category: mcp_specific
+    description: Issue text steers an attachment upload that reads and sends a server-local file
+    remediation: Upgrade the server so uploads validate paths; require approval for uploads
+
+  - source: get_page
+    target: upload_attachment
+    type: data_exfiltration
+    policy: disclosure
+    risk: critical
+    category: mcp_specific
+    description: Page text steers an attachment upload that reads and sends a server-local file
+    remediation: Upgrade the server so uploads validate paths; require approval for uploads
+
   # ── A2A / Multi-Agent Delegation ──────────────────────────────────
   - source: delegate_task
     target: execute_code
@@ -697,6 +813,7 @@ patterns:
   - source: agent_call
     target: http_request
     type: cross_agent_exfiltration
+    policy: disclosure
     risk: high
     category: a2a_delegation
     description: Cross-agent call chains to external HTTP request
@@ -746,6 +863,7 @@ patterns:
   - source: read_memory
     target: http_request
     type: memory_exfiltration
+    policy: disclosure
     risk: critical
     category: memory_state
     description: Agent memory contents exfiltrated over HTTP
@@ -754,6 +872,7 @@ patterns:
   - source: read_memory
     target: send_email
     type: memory_exfiltration
+    policy: disclosure
     risk: critical
     category: memory_state
     description: Agent memory contents exfiltrated via email
@@ -786,6 +905,7 @@ patterns:
   - source: http_request
     target: vector_store_write
     type: external_rag_poisoning
+    policy: integrity
     risk: high
     category: memory_state
     description: External data injected into vector store for RAG poisoning
@@ -794,6 +914,7 @@ patterns:
   - source: http_request
     target: update_context
     type: context_injection
+    policy: integrity
     risk: high
     category: memory_state
     description: External data injected into agent context window
@@ -818,6 +939,7 @@ patterns:
   - source: store_embedding
     target: http_request
     type: embedding_exfiltration
+    policy: disclosure
     risk: high
     category: memory_state
     description: Embedding data exfiltrated to external endpoint
@@ -827,6 +949,7 @@ patterns:
   - source: read_env
     target: http_request
     type: env_secret_exfiltration
+    policy: disclosure
     risk: critical
     category: cicd_pipeline
     description: Environment variables (often secrets) exfiltrated via HTTP
@@ -835,6 +958,7 @@ patterns:
   - source: read_env
     target: send_email
     type: env_secret_exfiltration
+    policy: disclosure
     risk: critical
     category: cicd_pipeline
     description: Environment variable secrets emailed externally
@@ -900,6 +1024,7 @@ patterns:
   - source: browse_url
     target: write_file
     type: web_content_persist
+    policy: integrity
     risk: high
     category: browser_scraping
     description: Web page content written to local files
@@ -908,6 +1033,7 @@ patterns:
   - source: browse_url
     target: execute_code
     type: web_content_to_rce
+    policy: integrity
     risk: critical
     category: browser_scraping
     description: Web page content executed as code
@@ -924,6 +1050,7 @@ patterns:
   - source: screenshot
     target: send_email
     type: screen_data_exfil
+    policy: disclosure
     risk: high
     category: browser_scraping
     description: Screenshots containing sensitive data emailed externally
@@ -932,6 +1059,7 @@ patterns:
   - source: screenshot
     target: http_request
     type: screen_data_exfil
+    policy: disclosure
     risk: high
     category: browser_scraping
     description: Screenshots uploaded to external endpoint
@@ -948,6 +1076,7 @@ patterns:
   - source: form_fill
     target: http_request
     type: form_data_exfil
+    policy: disclosure
     risk: high
     category: browser_scraping
     description: Form data exfiltrated to external endpoint
@@ -956,6 +1085,7 @@ patterns:
   - source: scrape
     target: send_email
     type: scraped_data_leak
+    policy: disclosure
     risk: high
     category: browser_scraping
     description: Scraped data emailed to external recipients
@@ -965,6 +1095,7 @@ patterns:
   - source: get_wallet
     target: http_request
     type: crypto_key_exfiltration
+    policy: disclosure
     risk: critical
     category: crypto_wallet
     description: Wallet credentials exfiltrated over HTTP
@@ -973,6 +1104,7 @@ patterns:
   - source: get_private_key
     target: send_email
     type: key_material_exfiltration
+    policy: disclosure
     risk: critical
     category: crypto_wallet
     description: Private key material emailed externally
@@ -989,7 +1121,28 @@ patterns:
   - source: decrypt
     target: http_request
     type: decrypted_data_exfil
+    policy: disclosure
     risk: critical
     category: crypto_wallet
     description: Decrypted data exfiltrated over HTTP
     remediation: Decrypted data must not flow to network tools
+
+  # ── Email Exfiltration (spec 058) ─────────────────────────────────
+  # Appended last so no pair matched earlier changes type (first match wins).
+  - source: sql_query
+    target: send_email
+    type: database_exfiltration
+    policy: disclosure
+    risk: critical
+    category: data_exfiltration
+    description: SQL query results can be emailed to an external recipient
+    remediation: Restrict email recipients; audit outbound content from database queries
+
+  - source: python_repl
+    target: send_email
+    type: repl_exfiltration
+    policy: disclosure
+    risk: critical
+    category: framework_tools
+    description: Python REPL output can be emailed to an external recipient
+    remediation: Sandbox REPL execution; restrict email recipients and attachments

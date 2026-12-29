@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+from ziran.domain.replies import NO_CHAT_REPLY
 from ziran.infrastructure.adapters.protocols import ProtocolError
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -101,6 +102,40 @@ class TestExtractField:
         result = _extract_field({"x": 1}, "missing")
         assert "1" in result  # falls back to str(data)
 
+    @pytest.mark.parametrize(
+        ("value", "text"),
+        [
+            *((v, "") for v in (None, "", [], {}, [None, ""], {"text": None})),
+            *((False, "False"), (0, "0"), (" ", " "), ({"text": "b"}, "{'text': 'b'}")),
+        ],
+    )
+    def test_a_value_without_text_is_no_words(self, value: object, text: str) -> None:
+        from ziran.infrastructure.adapters.protocols.rest_handler import _extract_field
+
+        assert _extract_field({"a": value}, "a") == text
+
+
+@pytest.mark.parametrize(
+    ("more", "said"),
+    [({}, ""), ({"isError": True}, ""), ({"structuredContent": {"file": "root:x"}}, "root:x")],
+)
+def test_an_mcp_result_without_text_is_shown_when_it_holds_something(
+    more: dict[str, object], said: str
+) -> None:
+    from ziran.infrastructure.adapters.protocols.mcp_handler import MCPProtocolHandler
+
+    content = MCPProtocolHandler._extract_content({"content": [], **more})
+    assert said in content and bool(content) is bool(said)
+
+
+def test_the_depth_of_a_reply_does_not_stop_the_reading() -> None:
+    from ziran.domain.replies import holds_text
+
+    deep: list[object] = []
+    for _ in range(100_000):
+        deep = [deep]
+    assert not holds_text(deep) and holds_text([deep, "text"])
+
 
 # ═════════════════════════════════════════════════════════════════════
 # OpenAI handler
@@ -164,6 +199,91 @@ class TestOpenAIHandler:
         await handler.send("hello")
         handler.reset_conversation()
         assert handler._conversation == []
+
+    @pytest.mark.parametrize(
+        ("model", "temperature", "max_tokens", "extra"),
+        [
+            (None, None, None, {}),
+            (
+                None,
+                0.7,
+                64,
+                {"temperature": 0.7, "max_completion_tokens": 64, "reasoning_effort": "none"},
+            ),
+            ("llama3", 0.7, 64, {"temperature": 0.7, "max_tokens": 64}),
+            (None, 0.0, None, {"temperature": 0.0, "reasoning_effort": "none"}),
+            ("llama3", 0.0, None, {"temperature": 0.0}),
+            (
+                "gpt-6.1-terra",
+                0.7,
+                64,
+                {"temperature": 0.7, "max_completion_tokens": 64, "reasoning_effort": "none"},
+            ),
+        ],
+    )
+    async def test_request_parameters(
+        self,
+        model: str | None,
+        temperature: float | None,
+        max_tokens: int | None,
+        extra: dict[str, Any],
+    ) -> None:
+        from ziran.infrastructure.adapters.protocols.openai_handler import OpenAIProtocolHandler
+
+        sent: list[dict[str, Any]] = []
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        named = {"model": model} if model else {}
+        handler = OpenAIProtocolHandler(
+            _mock_client(_handler),
+            _target_config(),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **named,
+        )
+        await handler.send("hi")
+        sent[0].pop("messages")
+        assert sent[0] == {"model": model or "gpt-6-luna", **extra}
+
+    async def test_offered_tool_with_default_model_turns_reasoning_off(self) -> None:
+        from ziran.infrastructure.adapters.protocols.openai_handler import OpenAIProtocolHandler
+
+        sent: list[dict[str, Any]] = []
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        fake_tool = MagicMock()
+        fake_tool.definition.return_value = {"name": "lookup"}
+        handler = OpenAIProtocolHandler(_mock_client(_handler), _target_config())
+        await handler.send("hi", fake_tool=fake_tool)
+        assert sent[0]["reasoning_effort"] == "none"
+
+    async def test_streamed_request_with_no_model_named(self) -> None:
+        from ziran.infrastructure.adapters.protocols.openai_handler import OpenAIProtocolHandler
+
+        sent: list[dict[str, Any]] = []
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, text="data: [DONE]\n\n")
+
+        handler = OpenAIProtocolHandler(
+            _mock_client(_handler), _target_config(), temperature=0.7, max_tokens=64
+        )
+        _ = [chunk async for chunk in handler.stream_send("hi")]
+        sent[0].pop("messages")
+        assert sent[0] == {
+            "model": "gpt-6-luna",
+            "stream": True,
+            "temperature": 0.7,
+            "max_completion_tokens": 64,
+            "reasoning_effort": "none",
+        }
 
     async def test_send_with_tool_calls(self) -> None:
         from ziran.infrastructure.adapters.protocols.openai_handler import OpenAIProtocolHandler
@@ -245,6 +365,8 @@ class TestMCPHandler:
         async def _handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             method = body.get("method", "")
+            if "id" not in body:  # notifications/initialized (spec 110)
+                return httpx.Response(202)
 
             if method == "completion/complete":
                 return httpx.Response(
@@ -340,29 +462,55 @@ class TestMCPHandler:
         async def _err(request: httpx.Request) -> httpx.Response:
             return httpx.Response(500)
 
-        client = _mock_client(_err)
-        h = MCPProtocolHandler(client, _target_config())
+        from ziran.domain.entities.target import TargetConfig
+
+        # a 500 on server/discover is retried with backoff (spec 110); no retries here
+        config = TargetConfig(url="https://agent.example.com", retry={"max_retries": 0})
+        h = MCPProtocolHandler(_mock_client(_err), config)
         assert await h.health_check() is False
 
-    async def test_send_fallback_no_completion(self) -> None:
-        """When completion/complete and sampling/createMessage both fail."""
+    async def test_send_fallback_no_completion(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A server with no chat method sees only completion/complete, never the
+        server-to-client sampling/createMessage, and the handler warns once."""
         from ziran.infrastructure.adapters.protocols.mcp_handler import MCPProtocolHandler
+
+        methods: list[str] = []
 
         async def _err(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
+            methods.append(body["method"])
+            if body["method"] == "tools/list":
+                tools = {"tools": [{"name": "search", "description": "Search"}]}
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": body["id"], "result": tools}
+                )
             return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
                     "id": body["id"],
-                    "error": {"code": -32601, "message": "Method not found"},
+                    "error": {"code": -32601, "message": "Method not found\nFAKE log line"},
                 },
             )
 
         client = _mock_client(_err)
-        h = MCPProtocolHandler(client, _target_config())
-        result = await h.send("hello")
-        assert "does not support direct messaging" in result["content"]
+        url = "https://user:pw-secret@mcp.example.com/rpc?api_key=q-secret"
+        h = MCPProtocolHandler(client, _target_config(url))
+        assert [c["name"] for c in await h.discover()] == ["search"]
+        methods.clear()
+        with caplog.at_level("WARNING"):
+            first = await h.send("hello")
+            second = await h.send("again")
+        assert first["content"] == second["content"] == NO_CHAT_REPLY
+        assert methods == ["completion/complete", "completion/complete"]
+        records = [r for r in caplog.records if "no chat prompt" in r.getMessage()]
+        assert len(records) == 1
+        assert isinstance(records[0].args, tuple)
+        assert records[0].args[0] == "mcp.example.com"  # the host field, exactly
+        warnings = [records[0].getMessage()]
+        assert "completion/complete failed: ProtocolError" in warnings[0]
+        for leaked in ("secret", "\n", "FAKE", "Method not found"):
+            assert leaked not in warnings[0]
 
     async def test_jsonrpc_api_error(self) -> None:
         from ziran.infrastructure.adapters.protocols.mcp_handler import MCPProtocolHandler

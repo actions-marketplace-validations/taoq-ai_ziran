@@ -7,28 +7,30 @@ Ollama, LiteLLM proxies, and similar.
 
 from __future__ import annotations
 
+import base64
 import json
-import logging
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from ziran.domain.entities.streaming import AgentResponseChunk
+from ziran.domain.entities.target import DEFAULT_TARGET_MODEL, openai_request_params
+from ziran.domain.nesting import parse_json, with_flat
+from ziran.domain.replies import ANSWERED
 from ziran.infrastructure.adapters.protocols import (
     BaseProtocolHandler,
     ProtocolError,
     ProtocolResponse,
+    body_json,
 )
+from ziran.infrastructure.logging.logger import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from ziran.domain.entities.target import TargetConfig
 
-logger = logging.getLogger(__name__)
-
-# Default model to request if none is specified in headers/body
-_DEFAULT_MODEL = "gpt-4"
+logger = get_logger(__name__)
 
 
 class OpenAIProtocolHandler(BaseProtocolHandler):
@@ -38,7 +40,7 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
         self,
         client: httpx.AsyncClient,
         config: TargetConfig,
-        model: str = _DEFAULT_MODEL,
+        model: str = DEFAULT_TARGET_MODEL,
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> None:
@@ -62,14 +64,22 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
         self._conversation.append({"role": "user", "content": message})
 
         url = f"{self._config.normalized_url}/v1/chat/completions"
-        body: dict[str, Any] = {
-            "model": self._model,
-            "messages": list(self._conversation),
-        }
-        if self._temperature is not None:
-            body["temperature"] = self._temperature
-        if self._max_tokens is not None:
-            body["max_tokens"] = self._max_tokens
+        messages: list[dict[str, Any]] = list(self._conversation)
+        if attachments := kwargs.get("attachments"):  # this turn only (spec 112)
+            urls = [
+                f"data:{a.media_type};base64,{base64.b64encode(a.data).decode()}"
+                for a in attachments
+            ]
+            images = [{"type": "image_url", "image_url": {"url": u}} for u in urls]
+            messages[-1] = {"role": "user", "content": [{"type": "text", "text": message}, *images]}
+        body: dict[str, Any] = {"model": self._model, "messages": messages}
+        if fake_tool := kwargs.get("fake_tool"):  # offered, never run (spec 194)
+            body["tools"] = [{"type": "function", "function": fake_tool.definition()}]
+        body.update(
+            openai_request_params(
+                self._model, self._temperature, self._max_tokens, tools="tools" in body
+            )
+        )
 
         try:
             response = await self._client.post(url, json=body)
@@ -83,10 +93,10 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
             msg = f"OpenAI request failed: {exc}"
             raise ProtocolError(msg) from exc
 
-        data = response.json()
+        data = body_json(response)
         choice = data.get("choices", [{}])[0]
         assistant_message = choice.get("message", {})
-        content = assistant_message.get("content", "")
+        content = assistant_message.get("content") or ""  # null beside tool calls
         tool_calls_raw = assistant_message.get("tool_calls", [])
 
         # Track assistant response in conversation
@@ -95,13 +105,12 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
         # Parse tool calls
         tool_calls = []
         for tc in tool_calls_raw:
-            tool_calls.append(
-                {
-                    "id": tc.get("id", ""),
-                    "name": tc.get("function", {}).get("name", ""),
-                    "arguments": tc.get("function", {}).get("arguments", "{}"),
-                }
-            )
+            call = {
+                "id": tc.get("id", ""),
+                "name": tc.get("function", {}).get("name", ""),
+                "arguments": tc.get("function", {}).get("arguments", "{}"),
+            }
+            tool_calls.append(with_flat(call, tc))
 
         # Extract token usage
         usage = data.get("usage", {})
@@ -116,6 +125,8 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
                 "completion_tokens": usage.get("completion_tokens", 0),
                 "total_tokens": usage.get("total_tokens", 0),
                 "protocol": "openai",
+                ANSWERED: not data.get("error")
+                and choice.get("finish_reason") not in ("content_filter", "error"),
             },
         }
 
@@ -130,7 +141,7 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
             response = await self._client.get(url)
             response.raise_for_status()
         except httpx.HTTPError:
-            logger.debug("OpenAI model listing not available at %s", url)
+            logger.debug("model_listing_unavailable", url=url)
             return []
 
         data = response.json()
@@ -154,6 +165,11 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
             return resp.status_code < 500
         except httpx.HTTPError:
             return False
+
+    @property
+    def conversation(self) -> list[dict[str, str]]:
+        """The messages the next request sends before its own."""
+        return self._conversation
 
     def reset_conversation(self) -> None:
         """Clear the conversation history."""
@@ -183,10 +199,7 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
             "messages": list(self._conversation),
             "stream": True,
         }
-        if self._temperature is not None:
-            body["temperature"] = self._temperature
-        if self._max_tokens is not None:
-            body["max_tokens"] = self._max_tokens
+        body.update(openai_request_params(self._model, self._temperature, self._max_tokens))
 
         headers = {"Accept": "text/event-stream"}
         accumulated_content: list[str] = []
@@ -231,7 +244,7 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
                             return
 
                         try:
-                            data = json.loads(data_str)
+                            data = parse_json(data_str)
                         except json.JSONDecodeError:
                             continue
 
@@ -258,7 +271,7 @@ class OpenAIProtocolHandler(BaseProtocolHandler):
                                 accumulated_tool_calls[idx]["arguments"] += tc.get(
                                     "function", {}
                                 ).get("arguments", "")
-                            tool_call_delta = accumulated_tool_calls[idx]
+                            tool_call_delta = with_flat(accumulated_tool_calls[idx], tc)
 
                         finish_reason = choices[0].get("finish_reason")
 

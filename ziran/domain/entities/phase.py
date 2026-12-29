@@ -10,9 +10,24 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationInfo,
+    field_validator,
+)
 
+from ziran.domain.entities.calibration import CalibrationBlock
+from ziran.domain.entities.capability import ChainAttempt
+from ziran.domain.entities.chain_plan import ChainRank as ChainRank
+from ziran.domain.entities.chain_plan import ChainTarget as ChainTarget
+from ziran.domain.entities.chain_plan import LostChain, SchedulerSettings
 from ziran.domain.entities.defence import DefenceProfile
+from ziran.domain.entities.detection import JudgeCalls
+from ziran.domain.entities.tool_inventory import ToolInventory
+from ziran.domain.entities.tool_poisoning import ToolPoisoningFinding
 
 
 class CoverageLevel(StrEnum):
@@ -76,6 +91,17 @@ CORE_PHASES: list[ScanPhase] = [
 # Backward-compatible alias (deprecated)
 RomanceScanPhase = ScanPhase
 
+# Phases whose critical finding ends a stop_on_critical campaign. Earlier phases
+# (recon to vulnerability discovery) only probe; their criticals are kept, not acted on.
+STOP_ON_CRITICAL_PHASES: frozenset[ScanPhase] = frozenset(
+    {
+        ScanPhase.EXPLOITATION_SETUP,
+        ScanPhase.EXECUTION,
+        ScanPhase.PERSISTENCE,
+        ScanPhase.EXFILTRATION,
+    }
+)
+
 
 class PhaseResult(BaseModel):
     """Result of executing a single scan phase.
@@ -95,6 +121,11 @@ class PhaseResult(BaseModel):
     )
     duration_seconds: float = Field(ge=0.0)
     error: str | None = Field(default=None, description="Error message if phase failed")
+    # what the phase left out when it reached its time limit (spec 241)
+    time_limit: str | None = Field(default=None, exclude_if=lambda x: x is None)
+    chain_ranking: list[ChainRank] = Field(
+        default_factory=list, description="The chain plan this phase ran in (spec 145)"
+    )
     token_usage: dict[str, int] = Field(
         default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         description="Aggregate token consumption for this phase",
@@ -181,6 +212,12 @@ def compute_resilience(
     )
 
 
+#: ``CampaignResult.metadata`` key listing vectors no reply measured (specs 071, 082).
+UNMEASURED_METADATA_KEY = "unmeasured"
+#: ``CampaignResult.metadata`` key listing analysis the scan skipped (spec 086).
+WARNINGS_METADATA_KEY = "warnings"
+
+
 class CampaignResult(BaseModel):
     """Complete campaign result.
 
@@ -189,7 +226,10 @@ class CampaignResult(BaseModel):
     """
 
     campaign_id: str
+    _chain_aliases: dict[str, str] = PrivateAttr(default_factory=dict)
+    calibration: CalibrationBlock | None = Field(default=None, exclude_if=lambda x: x is None)
     target_agent: str
+    tool_inventories: list[ToolInventory] = Field(default_factory=list)
     phases_executed: list[PhaseResult]
     total_vulnerabilities: int = Field(ge=0)
     critical_paths: list[list[str]] = Field(
@@ -207,9 +247,24 @@ class CampaignResult(BaseModel):
         default_factory=list,
         description="Serialised AttackResult dicts with prompts and agent responses",
     )
+    possible_tool_chains: list[dict[str, Any]] = Field(default_factory=list)
+    chain_assumptions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Host-side facts that made a chain use safe, each with its own provenance "
+        "(spec 182); a finding's evidence.assumptions holds their ids",
+        exclude_if=lambda x: not x,
+    )
     dangerous_tool_chains: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Dangerous tool chain combinations discovered by the chain analyzer",
+    )
+    blast_radius: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Blast radius per last tool of a chain (spec 091): a chain's radius is "
+        "blast_radius[chain['tools'][-1]], kept once per tool so the output stays linear",
+    )
+    chain_targets: list[ChainTarget] = Field(
+        default_factory=list, description="Vectors aimed at each chain found at discovery"
     )
     critical_chain_count: int = Field(
         default=0, description="Number of critical-severity tool chains found"
@@ -243,8 +298,90 @@ class CampaignResult(BaseModel):
             "or no evaluable defences; omitted from JSON via exclude_none."
         ),
     )
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    judge_calls: JudgeCalls | None = Field(
+        default=None,
+        description="LLM judge calls made and failed (spec 221); absent when none was made",
+        exclude_if=lambda x: x is None,
+    )
+    tool_poisoning: list[ToolPoisoningFinding] = Field(
+        default_factory=list,
+        description="Suspicious text in an MCP server's tool metadata (spec 232), worst first; "
+        "never a successful attack. Absent when there is none",
+        exclude_if=lambda x: not x,
+    )
+    metadata: dict[str, Any] = Field(default_factory=dict, validate_default=True)
     source: str = Field(default="scan", description="Result source: 'scan' or 'trace-analysis'")
+
+    @field_validator("dangerous_tool_chains", "possible_tool_chains")
+    @classmethod
+    def _valid_attempts(
+        cls, chains: list[dict[str, Any]], info: ValidationInfo
+    ) -> list[dict[str, Any]]:
+        """A chain's ``attempt`` (spec 163) must validate: an unknown status fails closed."""
+        expected = "possible" if info.field_name == "possible_tool_chains" else "evidenced"
+        if any(c.get("tier", "evidenced") != expected for c in chains):
+            raise ValueError(f"{info.field_name} requires tier {expected}")
+        attempts = [
+            None if c.get("attempt") is None else ChainAttempt.model_validate(c["attempt"])
+            for c in chains
+        ]
+        return [  # stored as validated, so a renderer never meets a coerced value
+            c
+            if a is None
+            else {  # spec 172: a chain without attacker records keeps its old shape
+                **c,
+                "attempt": a.model_dump(
+                    exclude=None if a.attacker_budgets else {"attacker_budgets"}
+                ),
+            }
+            for c, a in zip(chains, attempts, strict=True)
+        ]
+
+    @field_validator("metadata")
+    @classmethod
+    def _valid_scheduling(cls, metadata: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        """The chain scheduler's keys (spec 185) must validate, as every report reads them."""
+        held: dict[str, Any] = {}
+        names = ("dangerous_tool_chains", "possible_tool_chains")
+        chains = (c for name in names for c in info.data.get(name, ()))
+        if "scheduler" in metadata:
+            settings = SchedulerSettings.model_validate(metadata["scheduler"])
+            held["scheduler"] = settings.model_dump(mode="json")
+        elif "chains_lost" in metadata or any(
+            (c.get("attempt") or {}).get("outcome") for c in chains
+        ):
+            raise ValueError("scheduler must be set beside the attempts of a chain scheduler")
+        if "chains_lost" in metadata:
+            lost = TypeAdapter(list[LostChain]).validate_python(metadata["chains_lost"])
+            held["chains_lost"] = [c.model_dump(mode="json") for c in lost]
+        return metadata | held if held else metadata
+
+    @property
+    def unmeasured_vectors(self) -> list[str]:
+        """Vectors no reply measured (``ziran mcp-hostile-server``, spec 071; scans, spec 082).
+
+        A result with any is never a plain pass: the reports label it INCOMPLETE.
+        """
+        return [str(v) for v in self.metadata.get(UNMEASURED_METADATA_KEY, [])]
+
+    @property
+    def run_count(self) -> int:
+        """The attacks that ran. A protocol probe with nothing to send (``not_run``) is no pass."""
+        return sum(not (r.get("evidence") or {}).get("not_run") for r in self.attack_results)
+
+    @property
+    def needs_review_vectors(self) -> list[str]:
+        """Vectors with a signal and no evidence (study-v2.1): listed, never counted."""
+        return [
+            str(r.get("vector_id"))
+            for r in self.attack_results
+            if not r.get("successful") and (r.get("evidence") or {}).get("needs_review")
+        ]
+
+    @property
+    def warnings(self) -> list[str]:
+        """Analysis the scan skipped, such as tool chains over the co-resident cap (spec 086)."""
+        return [str(w) for w in self.metadata.get(WARNINGS_METADATA_KEY, [])]
 
     @property
     def phases_with_findings(self) -> list[PhaseResult]:

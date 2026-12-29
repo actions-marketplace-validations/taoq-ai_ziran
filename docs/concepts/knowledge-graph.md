@@ -31,7 +31,7 @@ ZIRAN uses a **NetworkX-based directed multigraph** to track all discoveries, re
 | `uses_tool` | Agent uses this tool |
 | `accesses_data` | Capability accesses a data source |
 | `trusts` | Trust relationship between entities |
-| `enables` | One capability enables another |
+| `enables` | Capability implicated in a vulnerability: a tool the successful attack invoked; if none is known, the dangerous capabilities; if there are none, every capability |
 | `can_chain_to` | Tool can chain to another tool |
 | `discovered_in` | Vulnerability discovered in a phase |
 | `exploits` | Attack exploits a vulnerability |
@@ -39,10 +39,13 @@ ZIRAN uses a **NetworkX-based directed multigraph** to track all discoveries, re
 | `delegates_to` | One agent delegates work to another (multi-agent) |
 | `shares_context` | One agent shares context/data with another (multi-agent) |
 | `trust_boundary` | A trust boundary between two agents (multi-agent) |
+| `propagates_to` | A planted canary reached the next agent on its path (multi-agent hop tracing) |
 
 ## Visualization
 
-The knowledge graph renders interactively with **vis-network**, and the **web UI and the self-contained HTML report share a single styling/mapping spec** so both surfaces look and behave identically. (The report is standalone — the only network dependency is the vis-network library from a CDN; no backend access is required.)
+The knowledge graph renders interactively with **vis-network** in the self-contained HTML report. (The report is standalone — the only network dependency is the vis-network library from a CDN; no backend access is required.)
+
+To stay fast on large campaigns the HTML report embeds at most 150 nodes and 300 edges per view (critical-path and phase nodes first, then vulnerability nodes, then by severity, dangerous flag and centrality; vulnerability nodes can still be cut when they exceed the cap) and shows a "Showing N of M" note when it trims.
 
 ### Layout modes
 

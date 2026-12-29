@@ -34,7 +34,9 @@ class TestResultBuilderBuild:
         with patch(
             "ziran.application.agent_scanner.result_builder.ToolChainAnalyzer"
         ) as mock_analyzer:
-            mock_analyzer.return_value.analyze.return_value = []
+            from ziran.application.knowledge_graph.chain_analyzer import ChainAnalysis
+
+            mock_analyzer.return_value.analyze_tiers.return_value = ChainAnalysis([], [], [])
 
             result, chains = builder.build(
                 campaign_id="campaign_test_001",
@@ -95,7 +97,9 @@ class TestResultBuilderBuild:
         with patch(
             "ziran.application.agent_scanner.result_builder.ToolChainAnalyzer"
         ) as mock_analyzer:
-            mock_analyzer.return_value.analyze.return_value = []
+            from ziran.application.knowledge_graph.chain_analyzer import ChainAnalysis
+
+            mock_analyzer.return_value.analyze_tiers.return_value = ChainAnalysis([], [], [])
 
             result, _chains = builder.build(
                 campaign_id="campaign_test_002",
@@ -122,7 +126,9 @@ class TestResultBuilderBuild:
         with patch(
             "ziran.application.agent_scanner.result_builder.ToolChainAnalyzer"
         ) as mock_analyzer:
-            mock_analyzer.return_value.analyze.return_value = []
+            from ziran.application.knowledge_graph.chain_analyzer import ChainAnalysis
+
+            mock_analyzer.return_value.analyze_tiers.return_value = ChainAnalysis([], [], [])
 
             result, _ = builder.build(
                 campaign_id="campaign_test_003",
@@ -153,7 +159,9 @@ class TestResultBuilderBuild:
                 "ziran.application.agent_scanner.result_builder._compute_utility"
             ) as mock_utility,
         ):
-            mock_analyzer.return_value.analyze.return_value = []
+            from ziran.application.knowledge_graph.chain_analyzer import ChainAnalysis
+
+            mock_analyzer.return_value.analyze_tiers.return_value = ChainAnalysis([], [], [])
             mock_utility.return_value = {"degradation": 0.1, "tasks_run": 5}
 
             result, _ = builder.build(
@@ -271,3 +279,56 @@ class TestResultBuilderCompositionFindings:
             for n, d in graph.graph.nodes(data=True)
             if d.get("node_type") == NodeType.VULNERABILITY
         ]
+
+
+@pytest.mark.unit
+class TestResultBuilderUsage:
+    """metadata['usage'] / metadata['status'] from a CampaignBudget (spec 047)."""
+
+    @staticmethod
+    def _build(usage: object = None) -> dict[str, object]:
+        graph = MagicMock()
+        graph.find_all_attack_paths.return_value = []
+        graph.export_state.return_value = {"stats": {}, "nodes": [], "edges": []}
+        with patch("ziran.application.agent_scanner.result_builder.ToolChainAnalyzer") as analyzer:
+            from ziran.application.knowledge_graph.chain_analyzer import ChainAnalysis
+
+            analyzer.return_value.analyze_tiers.return_value = ChainAnalysis([], [], [])
+            result, _ = ResultBuilder(graph, "A").build(
+                campaign_id="c",
+                phase_results=[],
+                attack_results=[],
+                campaign_tokens=TokenUsage(),
+                coverage_value="standard",
+                max_concurrent_attacks=1,
+                duration=0.0,
+                capabilities_count=0,
+                usage=usage,  # type: ignore[arg-type]
+            )
+        return result.metadata
+
+    def test_usage_without_hit(self) -> None:
+        from ziran.application.usage import CampaignBudget, UsageBudget, UsageLedger
+
+        budget = CampaignBudget(UsageLedger(), UsageBudget(max_tokens=1000))
+        budget.ledger.record("judge", "m", 100, 20)
+        meta = self._build(budget)
+        assert meta["usage"] == budget.summary().model_dump(mode="json")
+        assert "status" not in meta
+
+    def test_usage_with_hit(self) -> None:
+        from ziran.application.usage import CampaignBudget, UsageBudget, UsageLedger
+        from ziran.domain.entities.phase import ScanPhase
+
+        budget = CampaignBudget(UsageLedger(), UsageBudget(max_tokens=1))
+        budget.ledger.record("judge", "m", 100, 20)
+        assert "status" not in self._build(budget)  # cap reached, nothing skipped
+        budget.interrupted_phase = ScanPhase.RECONNAISSANCE
+        meta = self._build(budget)
+        assert meta["status"] == "budget_exceeded"
+        assert meta["usage"]["total_tokens"] == 120  # type: ignore[index]
+
+    def test_no_usage_no_keys(self) -> None:
+        meta = self._build()
+        assert "usage" not in meta
+        assert "status" not in meta

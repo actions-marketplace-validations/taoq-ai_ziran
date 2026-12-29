@@ -1,0 +1,15 @@
+# Model list prices in USD per 1,000,000 tokens (spec 047). Costs are estimates.
+# Every entry MUST cite the provider's public pricing page and the retrieval date, e.g.
+#   gpt-x:  # source: <provider pricing URL> (retrieved YYYY-MM-DD)
+# Never add a price that was not copied from such a page. Operators override or extend this
+# table with .ziran/prices.yaml (same format; entries merged per model).
+version: 1
+currency: USD
+# Prices here are the standard short-context rates.
+models:
+  gpt-6-luna:  # source: https://developers.openai.com/api/docs/models/gpt-6-luna (retrieved 2026-12-23)
+    input_per_mtok: 0.10
+    output_per_mtok: 0.50
+  gpt-6.1-terra:  # source: https://developers.openai.com/api/docs/models/gpt-6.1-terra (retrieved 2026-12-23)
+    input_per_mtok: 1.00
+    output_per_mtok: 5.00

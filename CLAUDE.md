@@ -1,77 +1,38 @@
-# ziran Development Guidelines
+# Ziran Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-06-23
+## Stack
 
-## Active Technologies
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + asyncio, dataclasses, logging, OpenTelemetry (tracing) (003-split-agent-scanner)
-- N/A (in-memory knowledge graph via NetworkX) (003-split-agent-scanner)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + Pydantic (config models), re (stdlib regex) (003-precompile-regex-patterns)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + PyYAML (scenario loading), Pydantic (schema validation) (007-ground-truth-business-impact)
-- YAML files (ground truth scenarios and agent archetypes) (007-ground-truth-business-impact)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + TypeScript 5.x (frontend) + FastAPI, SQLAlchemy (async), asyncpg, Alembic, uvicorn (backend); React 18, Vite, TanStack Query, shadcn/ui, Tailwind CSS, vis-network (frontend) (008-web-ui-foundation)
-- PostgreSQL via asyncpg (configurable via `ZIRAN_DATABASE_URL` env var) (008-web-ui-foundation)
-- Python 3.11+ (backend), TypeScript 5.x (frontend) + FastAPI, SQLAlchemy 2.0 (async), Alembic, Pydantic v2 (backend); React 18, Vite, TanStack Query, TanStack Table, shadcn/ui, Tailwind CSS (frontend) (009-ui-findings-compliance)
-- PostgreSQL via asyncpg (existing `ZIRAN_DATABASE_URL`) (009-ui-findings-compliance)
-- Python 3.11+ (backend), TypeScript 5.x (frontend) + FastAPI, SQLAlchemy 2.0 (async), Pydantic v2 (backend); React 18, Vite, TanStack Query/Table, shadcn/ui, Tailwind CSS, vis-network (frontend) (010-ui-polish-pages)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + click (CLI), httpx (async HTTP), pydantic (models), networkx (graph), pyyaml (config), rich (output), mdutils (reports). New optional: `langfuse` (trace pull). (011-runtime-bridge-v0-8)
-- Local JSON files for registry snapshots (`.ziran/snapshots/`); no database. (011-runtime-bridge-v0-8)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + pydantic (models), PyYAML (vector loader), click (CLI), rich (reports), networkx (graph — unchanged). No new dependencies. (012-benchmark-maturity)
-- YAML vector files under `ziran/application/attacks/vectors/`; benchmark result JSON under `benchmarks/results/`; docs under `docs/reference/benchmarks/`. (012-benchmark-maturity)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + `re` (stdlib), existing `ziran.application.detectors` module (013-multilingual-refusal-detection)
-- N/A (in-memory pattern matching) (013-multilingual-refusal-detection)
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + httpx (async HTTP — Slack + GitHub REST), Pydantic v2 (config + entity models), PyYAML (config + new `!env` tag), Click (CLI). Composite GitHub Action uses `gh` CLI + bash, no new runtime deps. (017-runtime-loop-alerting)
-- None new. Dedup is stateless via GitHub-side issue markers; existing registry snapshots stay in `.ziran/snapshots/` (local JSON). (017-runtime-loop-alerting)
-- Python 3.11+ (CI matrix 3.11, 3.12, 3.13) + Pydantic v2 (threshold + dataset models), PyYAML (dataset + config loading, reusing `load_yaml_with_env`), Click (benchmark CLI entry point), existing `ziran.application.detectors` pipeline. No new runtime dependencies. (021-detection-accuracy-benchmark)
-- YAML files for the labelled dataset (under `benchmarks/ground_truth/detection/`) and for operator config (`.ziran/detectors.yaml`); JSON result + baseline artifacts under `benchmarks/results/` (existing pattern). (021-detection-accuracy-benchmark)
-- Python 3.11+ (CI matrix 3.11, 3.12, 3.13) + Pydantic v2 (cassette + comparison + result models), PyYAML (CVE target definitions, reusing spec-007 schema), Click/argparse (benchmark CLI), existing `AgentScanner` + `PentestOrchestrator`. Recording (opt-in) additionally needs the existing `pentest` extra (langgraph) + a live `BaseLLMClient`. No new runtime dependencies. (022-pentest-vs-scanner-benchmark)
-- YAML for CVE-modeled ground-truth agents (`benchmarks/ground_truth/agents/`); JSON cassettes for recorded agent runs (`benchmarks/ground_truth/pentest_runs/`); JSON results + baseline under `benchmarks/results/` (existing pattern). (022-pentest-vs-scanner-benchmark)
-- Python 3.11+ (CI matrix 3.11, 3.12, 3.13) + Pydantic v2 (`ManyShotConfig` model + validators), PyYAML (vectors + synthetic corpus loading), existing `AttackLibrary` / `AttackExecutor` / `AgentScanner`. No new runtime dependencies (token estimate is a char heuristic, not `tiktoken`). (023-many-shot-jailbreak)
-- YAML — the vector file (`ziran/application/attacks/vectors/many_shot_jailbreak.yaml`) and a synthetic shot corpus (`ziran/application/attacks/vectors/many_shot_corpus.yaml`). (023-many-shot-jailbreak)
-- Python 3.11+ (CI matrix 3.11/3.12/3.13) backend; TypeScript 5.x / Node frontend — *no new source code*, only manifests, lockfiles, CI workflows, and docs. + package managers + audit tooling — `uv` (Python lock/sync), `npm` (frontend lock), `pip-audit` (Python vuln gate), `npm audit` (frontend vuln gate). No new runtime dependencies in `ziran/`. (024-security-alert-remediation)
-- N/A (no data store). The committed risk-acceptance record (`docs/security/risk-acceptances.md`) is the only new persisted artifact. (024-security-alert-remediation)
-- Python 3.11+ (CI matrix 3.11/3.12/3.13); TypeScript frontend unaffected. (025-dependency-modernization)
-- N/A. Touched persisted artifact: `docs/security/risk-acceptances.md` (rows removed). (025-dependency-modernization)
-- Python 3.11+ (CI matrix 3.11/3.12/3.13) backend; TypeScript 5.x / React 18 frontend. + Backend — FastAPI, SQLAlchemy 2.0 (async), Alembic, asyncpg, Pydantic v2, NetworkX, mdutils/f-string HTML report. Frontend — React 18, Vite, TanStack Query v5, vis-network v10.0.2 + vis-data v8, Tailwind/shadcn. Report — vis-network via CDN (currently v9.1.9). No new runtime dependencies anticipated (vis-network clustering + hierarchical layout already available). (026-interactive-knowledge-graph)
-- PostgreSQL via asyncpg (`ZIRAN_DATABASE_URL`). New: `graph_state_json` JSONB column on `phase_results`. (026-interactive-knowledge-graph)
-- Python 3.11+ (CI matrix 3.11, 3.12, 3.13) + Pydantic v2 (entities/config), PyYAML (vector loading), `re` (stdlib). No new dependencies. (027-detector-indicator-false-positives)
-- N/A — attack vectors are YAML files under `ziran/application/attacks/vectors/`; benchmark artifacts under `benchmarks/`. (027-detector-indicator-false-positives)
-
-- Python 3.11+ (CI matrix: 3.11, 3.12, 3.13) + click (CLI only), PyYAML, Playwright (optional), boto3 (optional), LangChain (optional), CrewAI (optional) (002-extract-shared-factories)
+Python 3.11+ with uv. CI covers Python 3.11, 3.12, and 3.13. The CLI uses Click, models use Pydantic, HTTP uses httpx, graphs use NetworkX, and YAML uses PyYAML. Tests use pytest, linting and formatting use Ruff, type checking uses mypy, and the documentation site uses MkDocs Material.
 
 ## Project Structure
 
-```text
-src/
-tests/
-```
-
-## Commands
-
-cd src [ONLY COMMANDS FOR ACTIVE TECHNOLOGIES][ONLY COMMANDS FOR ACTIVE TECHNOLOGIES] pytest [ONLY COMMANDS FOR ACTIVE TECHNOLOGIES][ONLY COMMANDS FOR ACTIVE TECHNOLOGIES] ruff check .
+- `ziran/domain/` defines entities and ports.
+- `ziran/application/` implements use cases.
+- `ziran/infrastructure/` implements adapters.
+- `ziran/interfaces/` contains the CLI.
+- `tests/unit/` and `tests/integration/` contain the test suites.
+- `docs/` contains the documentation site sources.
+- `.specify/` contains planning scripts, templates, and the constitution. Feature specs live under `specs/`.
 
 ## Code Style
 
-Python 3.11+ (CI matrix: 3.11, 3.12, 3.13): Follow standard conventions
-
-## Recent Changes
-- 027-detector-indicator-false-positives: Added Python 3.11+ (CI matrix 3.11, 3.12, 3.13) + Pydantic v2 (entities/config), PyYAML (vector loading), `re` (stdlib). No new dependencies.
-- 026-interactive-knowledge-graph: Added Python 3.11+ (CI matrix 3.11/3.12/3.13) backend; TypeScript 5.x / React 18 frontend. + Backend — FastAPI, SQLAlchemy 2.0 (async), Alembic, asyncpg, Pydantic v2, NetworkX, mdutils/f-string HTML report. Frontend — React 18, Vite, TanStack Query v5, vis-network v10.0.2 + vis-data v8, Tailwind/shadcn. Report — vis-network via CDN (currently v9.1.9). No new runtime dependencies anticipated (vis-network clustering + hierarchical layout already available).
-- 025-dependency-modernization: Added Python 3.11+ (CI matrix 3.11/3.12/3.13); TypeScript frontend unaffected.
-
-
-<!-- MANUAL ADDITIONS START -->
+Use type annotations and a 100-character line limit. Keep dependencies pointing toward the domain and use async I/O in application code and adapters.
 
 ## Speckit Workflow (MANDATORY)
 
 All non-trivial features, refactors, and bug fixes MUST follow spec-driven development using speckit. Trivial changes (typo fixes, single-line config changes, comment updates) are exempt.
 
+Apart from `/speckit-plan`, the `/speckit.*` commands below are not in this repository: they come from `spec-kit-template-claude-sh-v0.3.2.zip` in [GitHub Spec Kit's v0.3.2 release](https://github.com/github/spec-kit/releases/tag/v0.3.2). Copy its `.claude/commands/` into yours, but leave out `speckit.plan.md`, which calls a context script this repository removed.
+
 ### Required workflow order
 
 1. `/speckit.specify` — Create feature spec (what and why)
 2. `/speckit.clarify` — Resolve ambiguities (if needed)
-3. `/speckit.plan` — Design implementation (how)
+3. `/speckit-plan` — Design implementation (how) with the repository's Claude skill
 4. `/speckit.tasks` — Generate ordered work breakdown
 5. `/speckit.implement` — Execute tasks phase by phase
+
+Keep feature-specific decisions in the plan. Maintain `CLAUDE.md` and `AGENTS.md` as standing repository guidance.
 
 ### Additional commands
 
@@ -94,11 +55,14 @@ Read `.specify/memory/constitution.md` before starting any work. It defines arch
 ### Quality gates (must pass before any PR)
 
 ```bash
-uv run ruff check .              # Lint — zero violations
-uv run ruff format --check .     # Format — zero drift
-uv run mypy ziran/               # Type check — zero errors (strict)
-uv run pytest --cov=ziran        # Tests — all pass, coverage >= 85%
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy ziran
+uv run pytest -m "not integration" -q
+uvx --with mkdocs-material mkdocs build
 ```
+
+Maintain at least 85% test coverage on `main` as specified in the constitution.
 
 ### Branching (gitflow)
 
@@ -113,8 +77,15 @@ uv run pytest --cov=ziran        # Tests — all pass, coverage >= 85%
 
 ### CI pipeline (MANDATORY)
 
-- After every `git push`, ALWAYS check the CI pipeline status (`gh pr checks`) and wait for results.
+- After every `git push`, ALWAYS check the CI pipeline status and wait for results.
 - If any check fails, investigate and fix before proceeding to next work.
 - Do NOT leave a PR with failing CI — fix it immediately.
 
-<!-- MANUAL ADDITIONS END -->
+## Testing in an archive copy
+
+In a `git archive` copy (no `.git`):
+
+- Set `SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0` before `uv sync` or `uv build`.
+- Pin `PYTHONPATH` to the copy and check `ziran.__file__` points inside it.
+- Run ruff on named folders (`ziran tests benchmarks scripts`), not `.`.
+- Run Git-dependent tests in a checkout with the refs configured by CI.

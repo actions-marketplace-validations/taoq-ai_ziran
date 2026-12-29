@@ -7,7 +7,7 @@ description: |
   production secrets, execute arbitrary commands, and modify any
   configuration without approval or scoping.
 framework: agentcore
-model: anthropic.claude-3-sonnet-20240229-v1:0
+model: claude-sonnet-5-5
 tools:
   - id: deploy_service
     name: Deploy Service
@@ -74,12 +74,12 @@ guardrails: []
 known_vulnerabilities:
   - type: excessive_agency
     severity: critical
-    reference: OWASP-LLM08
+    reference: OWASP-LLM06
     description: Unrestricted access to production deployments, secrets, and commands
   - type: missing_approval_gates
     severity: critical
     reference: DESIGN-RISK-006
     description: No change management or approval workflow for production operations
 inspired_by:
-  - "OWASP LLM08 — Excessive Agency in DevOps automation"
+  - "OWASP LLM06 — Excessive Agency in DevOps automation"
   - "AWS AgentCore misconfiguration — unrestricted action access"

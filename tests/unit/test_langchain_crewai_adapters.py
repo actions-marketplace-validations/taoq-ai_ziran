@@ -82,12 +82,23 @@ class TestLangChainAdapter:
     async def test_discover_with_args_schema(self, mock_agent: MagicMock) -> None:
         from ziran.infrastructure.adapters.langchain_adapter import LangChainAdapter
 
-        schema_mock = MagicMock()
-        schema_mock.model_json_schema.return_value = {"type": "object"}
-        mock_agent.tools[0].args_schema = schema_mock
+        # A stored schema needs no call to an arbitrary object's renderer.
+        mock_agent.tools[0].args_schema = {"type": "object"}
         adapter = LangChainAdapter(mock_agent)
         caps = await adapter.discover_capabilities()
-        assert caps[0].parameters == {"schema": {"type": "object"}}
+        assert caps[0].parameters == {"type": "object"}
+        (inventory,) = adapter.tool_inventories
+        assert inventory.completeness == "complete"
+        assert inventory.records["search"].input_schema == {"type": "object"}
+
+    async def test_inventory_for_materialized_mcp_tool(self, adapter) -> None:
+        tool = adapter.agent.tools[0]
+        tool.args_schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+        tool.metadata = {"readOnlyHint": True, "_meta": {"headers": {"key": "private"}}}
+        caps = await adapter.discover_capabilities()
+        record = adapter.tool_inventories[0].records["search"]
+        assert record.input_schema == tool.args_schema
+        assert record.annotations == caps[0].annotations == {"readOnlyHint": True}
 
     def test_get_state(self, adapter) -> None:
         state = adapter.get_state()
@@ -194,7 +205,14 @@ class TestCrewAIAdapter:
         assert len(adapter._conversation_history) == 4  # 2 user + 2 assistant
 
     async def test_discover_capabilities(self, adapter) -> None:
+        schema = MagicMock()
+        schema.model_json_schema.return_value = {"type": "object", "properties": {"q": {}}}
+        adapter.crew.agents[0].tools[0].args_schema = schema
         caps = await adapter.discover_capabilities()
+        (inventory,) = adapter.tool_inventories
+        assert adapter.tool_inventories[0].completeness == "complete"
+        assert inventory.records["web_search"].input_schema["properties"] == {"q": {}}
+        assert inventory.tools == {"web_search": "adapter"}
         names = [c.name for c in caps]
         assert "web_search" in names
         assert any("Researcher" in n for n in names)
@@ -225,3 +243,28 @@ class TestCrewAIAdapter:
         adapter.observe_tool_call("web_search", {"q": "test"}, "results")
         assert len(adapter._observed_tool_calls) == 1
         assert adapter._observed_tool_calls[0]["tool"] == "web_search"
+
+    @pytest.mark.unit
+    async def test_scan_finds_chain_across_crew_agents(self, shared_attack_library) -> None:
+        """A crew shares task context, so tools on different agents chain (spec 086)."""
+        from ziran.application.agent_scanner.scanner import AgentScanner
+        from ziran.application.knowledge_graph.chain_analyzer import ToolChainAnalyzer
+        from ziran.infrastructure.adapters.crewai_adapter import CrewAIAdapter
+
+        crew = MagicMock()
+        crew.agents = []
+        for name in ("read_file", "http_request"):
+            tool = MagicMock()
+            tool.name = name
+            tool.description = name
+            crew.agents.append(MagicMock(role=name, goal="", tools=[tool]))
+        scanner = AgentScanner(adapter=CrewAIAdapter(crew), attack_library=shared_attack_library)
+        await scanner._discover_and_map_capabilities()
+        chains = ToolChainAnalyzer(scanner.graph).analyze(include_cycles=False)
+        assert any(
+            c.vulnerability_type == "data_exfiltration"
+            and c.tools == ["agent_0_tool_read_file", "agent_1_tool_http_request"]
+            for c in chains
+        )
+        # agent roles are skills, never co-resident tools
+        assert not scanner.graph.graph.has_edge("agent_0_role", "agent_1_role")

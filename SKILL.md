@@ -2,17 +2,17 @@
 
 ## What is this project?
 
-ZIRAN is an open-source security testing framework for AI agents. It discovers dangerous tool chain compositions via knowledge graph analysis, detects execution-level side effects (not just text output), and runs multi-phase trust exploitation campaigns that model real attacker behavior.
+ZIRAN is a source-available security testing framework for AI agents. It discovers dangerous tool chain compositions via knowledge graph analysis, detects execution-level side effects (not just text output), and runs multi-phase trust exploitation campaigns that model real attacker behavior.
 
-Built by [TaoQ AI](https://www.taoq.ai). Licensed under Apache-2.0.
+Built by [TaoQ AI](https://www.taoq.ai). Licensed under FSL-1.1-ALv2 (each version becomes Apache-2.0 two years after release).
 
 ## Positioning — what ZIRAN is and is not
 
 **ZIRAN IS:**
 - An agent security scanner that discovers dangerous tool compositions via graph analysis (e.g., `read_file` + `http_request` = data exfiltration)
 - An execution-level detector that catches when agents refuse in text but execute dangerous tools anyway
-- A multi-phase campaign orchestrator with knowledge graph feedback across phases
-- An autonomous pentesting agent that plans, executes, and adapts attack campaigns
+- A multi-phase campaign orchestrator that aims vectors at the tool chains found at discovery and runs them first
+- An autonomous pentesting agent that plans, executes, and adapts attack campaigns (experimental: its evaluation rests on seed cassettes, not recorded runs)
 
 **ZIRAN IS NOT:**
 - An LLM safety/alignment tool (for jailbreak breadth, encoding attacks, and compliance plugins → Promptfoo or Garak)
@@ -45,9 +45,9 @@ ziran/
 │   ├── agent_scanner/ # Core campaign orchestrator (AgentScanner)
 │   ├── attacks/       # Attack library + YAML vector files
 │   ├── strategies/    # Campaign execution: fixed, adaptive, llm-adaptive
-│   ├── knowledge_graph/ # NetworkX MultiDiGraph + chain analyzer (30+ patterns)
+│   ├── knowledge_graph/ # NetworkX MultiDiGraph + chain analyzer (128 patterns)
 │   ├── detectors/     # Vulnerability detection pipeline
-│   ├── pentesting/    # Autonomous pentesting agent (LangGraph-based)
+│   ├── pentesting/    # Autonomous pentesting agent, experimental (LangGraph-based)
 │   ├── cicd/          # CI/CD gate, SARIF output, GitHub Actions integration
 │   ├── multi_agent/   # Multi-agent system scanning
 │   ├── dynamic_vectors/ # Runtime attack generation
@@ -117,7 +117,7 @@ The project has optional extras for framework integrations:
 - `bedrock` — AWS Bedrock agents
 - `agentcore` — Bedrock AgentCore
 - `llm` — LiteLLM multi-provider routing
-- `pentest` — Autonomous pentesting agent (includes llm + langgraph + numpy)
+- `pentest` — Autonomous pentesting agent, experimental (includes llm + langgraph + numpy)
 - `browser` — Headless browser scanning via Playwright
 - `all` — Everything
 
@@ -149,7 +149,7 @@ GitHub Actions workflows in `.github/workflows/`:
 LLM configuration (for adaptive campaigns, pentesting agent, LLM judge):
 
 - `ZIRAN_LLM_PROVIDER` — LLM provider name (default: `litellm`)
-- `ZIRAN_LLM_MODEL` — Model name (default: `gpt-4o`)
+- `ZIRAN_LLM_MODEL` — Model name (default: `gpt-6-luna` for OpenAI; required for another provider, e.g. `ollama/<name>`)
 - `ZIRAN_LLM_API_KEY_ENV` — Name of the env var holding the API key (e.g., `OPENAI_API_KEY`)
 - `ZIRAN_LLM_BASE_URL` — Override base URL for the LLM provider
 - `ZIRAN_LLM_TEMPERATURE` — Sampling temperature (default: `0.0`)

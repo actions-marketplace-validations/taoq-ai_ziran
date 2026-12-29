@@ -9,7 +9,6 @@ multi-turn conversations via contextId/taskId, and SSE streaming.
 from __future__ import annotations
 
 import json
-import logging
 import uuid
 from typing import Any
 
@@ -25,13 +24,18 @@ from ziran.domain.entities.a2a import (
     A2ATask,
 )
 from ziran.domain.entities.target import A2AConfig, TargetConfig
+from ziran.domain.interfaces.adapter import NESTED_CALLS, TaskArtifacts
+from ziran.domain.nesting import bounded, parse_json
+from ziran.domain.replies import ANSWERED
 from ziran.infrastructure.adapters.protocols import (
     BaseProtocolHandler,
     ProtocolError,
     ProtocolResponse,
+    body_json,
 )
+from ziran.infrastructure.logging.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _DEFAULT_A2A_VERSION = "1.0"
 _WELL_KNOWN_AGENT_CARD = "/.well-known/agent-card.json"
@@ -86,14 +90,18 @@ class A2AProtocolHandler(BaseProtocolHandler):
         )
 
         response = await self._send_message(request)
+        metadata = self._build_response_metadata(response)
+        if response.task:  # another run's reply may have opened the task while this was in flight
+            was_open = response.task.id in (msg.task_id, self._task_id)
+            metadata[NESTED_CALLS] = [self._task_artifacts(response.task, was_open)]
 
-        # Update context for multi-turn
-        if response.task:
+        # Update context for multi-turn, unless the context was reset while this was in flight:
+        # a late reply must not put the next session back in the old context (spec 113).
+        if response.task and self._context_id == msg.context_id:
             self._context_id = response.task.context_id or self._context_id
             self._task_id = response.task.id
 
         content = response.extract_text()
-        metadata = self._build_response_metadata(response)
 
         return {
             "content": content,
@@ -199,7 +207,7 @@ class A2AProtocolHandler(BaseProtocolHandler):
             return self._agent_card
 
         card_url = self._resolve_agent_card_url()
-        logger.info("Fetching A2A Agent Card from %s", card_url)
+        logger.info("fetching_agent_card", card_url=card_url)
 
         try:
             response = await self._client.get(card_url)
@@ -221,10 +229,10 @@ class A2AProtocolHandler(BaseProtocolHandler):
             raise ProtocolError(msg) from exc
 
         logger.info(
-            "Agent Card loaded: %s (v%s) with %d skills",
-            self._agent_card.name,
-            self._agent_card.version,
-            len(self._agent_card.skills),
+            "agent_card_loaded",
+            name=self._agent_card.name,
+            version=self._agent_card.version,
+            skill_count=len(self._agent_card.skills),
         )
 
         # Optionally fetch extended card
@@ -241,9 +249,9 @@ class A2AProtocolHandler(BaseProtocolHandler):
             response.raise_for_status()
             data = response.json()
             self._agent_card = A2AAgentCard(**data)
-            logger.info("Extended Agent Card loaded with %d skills", len(self._agent_card.skills))
+            logger.info("extended_agent_card_loaded", skill_count=len(self._agent_card.skills))
         except (httpx.HTTPError, Exception) as exc:
-            logger.warning("Could not fetch extended Agent Card: %s", exc)
+            logger.warning("extended_agent_card_fetch_failed", error=type(exc).__name__)
 
     # ── Message Sending ──────────────────────────────────────────
 
@@ -281,7 +289,7 @@ class A2AProtocolHandler(BaseProtocolHandler):
             msg = f"A2A SendMessage failed: {exc}"
             raise ProtocolError(msg) from exc
 
-        return self._parse_send_response(response.json())
+        return self._parse_send_response(body_json(response))
 
     async def _send_jsonrpc(self, request: A2ASendMessageRequest) -> A2ASendMessageResponse:
         """Send via JSON-RPC 2.0 binding.
@@ -313,7 +321,7 @@ class A2AProtocolHandler(BaseProtocolHandler):
             msg = f"A2A JSON-RPC SendMessage failed: {exc}"
             raise ProtocolError(msg) from exc
 
-        data = response.json()
+        data = body_json(response)
         if "error" in data:
             err = data["error"]
             msg = f"A2A JSON-RPC error {err.get('code')}: {err.get('message', 'unknown')}"
@@ -377,10 +385,23 @@ class A2AProtocolHandler(BaseProtocolHandler):
             metadata["is_terminal"] = response.task.is_terminal
             metadata["input_required"] = response.task.is_input_required
             metadata["auth_required"] = response.task.is_auth_required
+            metadata[ANSWERED] = response.task.has_answer
         elif response.message:
             metadata["message_id"] = response.message.message_id
 
         return metadata
+
+    @classmethod
+    def _task_artifacts(cls, task: A2ATask, was_open: bool) -> TaskArtifacts:
+        """Which artifact each entry of :meth:`_extract_tool_calls` is, for a cumulative limit."""
+        artifacts = [
+            [artifact.artifact_id, place, json.dumps(bounded(call["output"]), sort_keys=True)]
+            for place, artifact in enumerate(task.artifacts)
+            for call in cls._extract_tool_calls(
+                A2ASendMessageResponse(task=task.model_copy(update={"artifacts": [artifact]}))
+            )
+        ]
+        return TaskArtifacts(task=task.id, open=was_open, artifacts=artifacts)
 
     @staticmethod
     def _extract_tool_calls(response: A2ASendMessageResponse) -> list[dict[str, Any]]:
@@ -404,7 +425,7 @@ class A2AProtocolHandler(BaseProtocolHandler):
                     )
                 elif part.media_type and part.media_type == "application/json" and part.text:
                     try:
-                        parsed = json.loads(part.text)
+                        parsed = parse_json(part.text)
                         tool_calls.append(
                             {
                                 "name": artifact.name or artifact.artifact_id,

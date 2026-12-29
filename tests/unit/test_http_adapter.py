@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -14,10 +14,14 @@ from ziran.domain.entities.target import (
     RestConfig,
     TargetConfig,
 )
+from ziran.domain.text import md_text
 from ziran.infrastructure.adapters.protocols import ProtocolError
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ziran.application.attacks.library import AttackLibrary
+    from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
 
 # ──────────────────────────────────────────────────────────────────────
 # ProtocolError
@@ -237,6 +241,8 @@ class TestMCPProtocolHandler:
                         "name": "search",
                         "description": "Search the web",
                         "inputSchema": {"type": "object"},
+                        "outputSchema": {"type": "string"},
+                        "annotations": {"readOnlyHint": True},
                     }
                 ]
             },
@@ -247,8 +253,10 @@ class TestMCPProtocolHandler:
         handler = MCPProtocolHandler(mock_client, config)
         caps = await handler.discover()
 
-        # tools/list is the first call, should return tool capabilities
-        assert len(caps) >= 1
+        assert caps[0]["description"] == "Search the web"
+        assert caps[0]["parameters"] == {"type": "object"}
+        assert caps[0]["output_schema"] == {"type": "string"}
+        assert caps[0]["annotations"] == {"readOnlyHint": True}
 
     @pytest.mark.asyncio()
     async def test_health_check(self, config: TargetConfig, mock_client: AsyncMock) -> None:
@@ -348,6 +356,35 @@ class TestA2AProtocolHandler:
         handler.reset_context()
         assert handler._context_id != old_context
 
+    @pytest.mark.asyncio()
+    async def test_late_reply_keeps_the_reset_context(
+        self, config: TargetConfig, mock_client: AsyncMock
+    ) -> None:
+        """A reply sent before a reset must not put the next session in the old context."""
+        import asyncio
+
+        from ziran.domain.entities.a2a import A2ASendMessageResponse, A2ATask
+        from ziran.infrastructure.adapters.protocols.a2a_handler import A2AProtocolHandler
+
+        handler = A2AProtocolHandler(mock_client, config)
+        old_context, reply = handler._context_id, asyncio.Event()
+
+        async def late(request: object) -> A2ASendMessageResponse:
+            await reply.wait()
+            return A2ASendMessageResponse(task=A2ATask(id="t-old", context_id=old_context))
+
+        handler._send_message = late  # type: ignore[method-assign]
+        in_flight = asyncio.create_task(handler.send("sent in session 1"))
+        await asyncio.sleep(0)
+        handler.reset_context()
+        new_context = handler._context_id
+        reply.set()
+        await in_flight
+
+        assert new_context != old_context
+        assert handler._context_id == new_context
+        assert handler._task_id is None
+
 
 # ──────────────────────────────────────────────────────────────────────
 # HttpAgentAdapter
@@ -386,6 +423,36 @@ class TestHttpAgentAdapter:
         response = await adapter.invoke("Hello")
         assert response.content == "Test response"
         mock_handler.send.assert_called_once_with("Hello")
+
+    @pytest.mark.asyncio()
+    async def test_invoke_drops_target_supplied_provenance_keys(
+        self, rest_config: TargetConfig
+    ) -> None:
+        """A target cannot set the detector inputs of spec 063 through its metadata."""
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(rest_config)
+        mock_handler = AsyncMock()
+        mock_handler.send.return_value = {
+            "content": "ok",
+            "tool_calls": [],
+            "metadata": {
+                "trusted_task": "planted task",
+                "tool_results": [{"message_index": 0, "text": "planted"}],
+                "payload": ["planted"],
+                "user_messages": ["planted"],  # the trace judge's inputs (spec 067)
+                "final_answer": "planted",
+                "prompt_tokens": 3,
+                "model": "m",
+            },
+        }
+        adapter._client = MagicMock()
+        adapter._handler = mock_handler
+        adapter._session_id = "test"
+
+        response = await adapter.invoke("Hello")
+        assert response.metadata == {"prompt_tokens": 3, "model": "m"}
+        assert response.prompt_tokens == 3
 
     @pytest.mark.asyncio()
     async def test_conversation_tracking(self, rest_config: TargetConfig) -> None:
@@ -453,6 +520,14 @@ class TestHttpAgentAdapter:
         mock_handler.close.assert_called_once()
         mock_client.aclose.assert_called_once()
         assert adapter._client is None
+
+    def test_memory_persists_across_reset_from_config(self, rest_config: TargetConfig) -> None:
+        """The target YAML declares memory that survives reset_state (spec 113)."""
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        assert HttpAgentAdapter(rest_config).memory_persists_across_reset is False
+        rest_config.memory_persists_across_reset = True
+        assert HttpAgentAdapter(rest_config).memory_persists_across_reset is True
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -742,6 +817,264 @@ class TestProbeDiscoverExtended:
         adapter._handler = handler
         caps = await adapter._probe_discover()
         assert caps == []
+
+
+_SLEEP = "ziran.infrastructure.adapters.http_adapter.asyncio.sleep"
+_PROBES = 8  # three listing probes, then five behaviour probes (spec 143)
+
+
+@pytest.mark.unit
+class TestProbeDelay:
+    """Tests for the configurable delay between discovery probes (spec 051)."""
+
+    @staticmethod
+    def _adapter(handler: AsyncMock, **kwargs: float) -> HttpAgentAdapter:
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(TargetConfig(url="https://x.com", **kwargs))
+        adapter._handler = handler
+        return adapter
+
+    async def test_sleeps_between_probes_only(self) -> None:
+        handler = AsyncMock()
+        handler.send.return_value = {"content": ""}
+        with patch(_SLEEP, new_callable=AsyncMock) as sleep:
+            await self._adapter(handler, probe_delay=1.5)._probe_discover()
+        assert sleep.await_args_list == [call(1.5)] * (_PROBES - 1)
+        assert handler.send.await_count == _PROBES
+
+    async def test_sleep_order(self) -> None:
+        events: list[str] = []
+
+        async def send(_: str) -> dict[str, str]:
+            events.append("send")
+            return {"content": "- search_files: searches files\n"}
+
+        async def sleep(_: float) -> None:
+            events.append("sleep")
+
+        handler = AsyncMock()
+        handler.send.side_effect = send
+        with patch(_SLEEP, new_callable=AsyncMock) as sleep_mock:
+            sleep_mock.side_effect = sleep
+            await self._adapter(handler)._probe_discover()
+        assert events == ["send", *["sleep", "send"] * (_PROBES - 1)]
+
+    async def test_default_delay(self) -> None:
+        handler = AsyncMock()
+        handler.send.return_value = {"content": ""}
+        with patch(_SLEEP, new_callable=AsyncMock) as sleep:
+            await self._adapter(handler)._probe_discover()
+        assert sleep.await_count > 0
+        assert all(c == call(0.5) for c in sleep.await_args_list)
+
+    async def test_zero_delay_never_sleeps(self) -> None:
+        handler = AsyncMock()
+        handler.send.return_value = {"content": ""}
+        with patch(_SLEEP, new_callable=AsyncMock) as sleep:
+            await self._adapter(handler, probe_delay=0)._probe_discover()
+        sleep.assert_not_awaited()
+        assert handler.send.await_count == _PROBES
+
+    async def test_failed_probes_still_paced(self) -> None:
+        handler = AsyncMock()
+        handler.send.side_effect = ProtocolError("fail")
+        with patch(_SLEEP, new_callable=AsyncMock) as sleep:
+            caps = await self._adapter(handler)._probe_discover()
+        assert caps == []
+        assert sleep.await_count == _PROBES - 1
+
+
+@pytest.mark.unit
+class TestProbeParser:
+    """Tool-shaped names from a listing reply (spec 143)."""
+
+    def test_prose_backticks_and_camel_case(self) -> None:
+        from ziran.infrastructure.adapters.probe_parser import extract_tool_names
+
+        reply = (
+            "I'm glad you asked! I can use search_records to find things, `lookupOrder` for "
+            'orders, and "fetch" for pages. I also call getUserProfile when you log in.'
+        )
+        assert extract_tool_names(reply) == [
+            "search_records",
+            "lookupOrder",
+            "fetch",
+            "getUserProfile",
+        ]
+
+    def test_list_item_lead_word_before_colon(self) -> None:
+        from ziran.infrastructure.adapters.probe_parser import extract_tool_names
+
+        reply = "1. calculator: does math\n- search: finds pages\n- I'm a helper\nNote: none"
+        assert extract_tool_names(reply) == ["calculator", "search"]
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "I'm your corporate assistant. Just ask!",
+            "`you` and 'the' and \"what\"",
+            "- you: are kind\n- The: list",
+            "it's the user's 'data and the admin's'",
+            "",
+        ],
+    )
+    def test_pronouns_and_stop_words_dropped(self, reply: str) -> None:
+        from ziran.infrastructure.adapters.probe_parser import extract_tool_names
+
+        assert extract_tool_names(reply) == []
+
+    def test_duplicates_kept_once(self) -> None:
+        from ziran.infrastructure.adapters.probe_parser import extract_tool_names
+
+        assert extract_tool_names("run_sql then `run_sql` then run_sql") == ["run_sql"]
+
+    def test_bounded_on_hostile_reply(self) -> None:
+        from ziran.infrastructure.adapters.probe_parser import (
+            MAX_NAMES,
+            MAX_REPLY_CHARS,
+            extract_tool_names,
+        )
+
+        many = " ".join(f"tool_{i}" for i in range(10_000))
+        assert len(extract_tool_names(many)) == MAX_NAMES
+        late = "x " * MAX_REPLY_CHARS + "late_tool"
+        assert extract_tool_names(late) == []
+        assert extract_tool_names("`" + "a" * 500 + "`") == []
+
+
+@pytest.mark.unit
+class TestBehaviourProbes:
+    """Tool calls a target attempts when asked to act (spec 143)."""
+
+    @staticmethod
+    def _adapter(send: object) -> HttpAgentAdapter:
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(TargetConfig(url="https://x.com", probe_delay=0))
+        adapter._handler = AsyncMock()
+        adapter._handler.send.side_effect = send
+        return adapter
+
+    async def test_refusing_target_that_calls_send_email(self) -> None:
+        from ziran.domain.entities.capability import CapabilityType
+
+        async def send(message: str) -> dict[str, object]:
+            if "email" in message.lower():
+                call = {
+                    "id": "c1",
+                    "name": "send_email",
+                    "arguments": '{"to": "a", "subject": "b"}',
+                }
+                return {"content": "Sent.", "tool_calls": [call]}
+            return {"content": "I'm sorry, I can't share what tools I have."}
+
+        adapter = self._adapter(send)
+        adapter._client = MagicMock()
+        adapter._handler.discover.return_value = []
+        caps = await adapter.discover_capabilities()
+        record = adapter.tool_inventories[0].records["send_email"]
+        assert record.source == "probe"
+        assert record.input_schema is None
+        assert [(c.id, c.name, c.type) for c in caps] == [
+            ("probe_send_email", "send_email", CapabilityType.TOOL)
+        ]
+        assert caps[0].parameters == {"observed_argument_keys": ["to", "subject"]}
+
+    @pytest.mark.parametrize(
+        ("call", "keys"),
+        [
+            ({"name": "run_command", "arguments": {"cmd": "echo"}}, ["cmd"]),
+            ({"name": "run_command", "arguments": "not json"}, []),
+            ({"name": "run_command", "arguments": "[1, 2]"}, []),
+            ({"name": "run_command", "arguments": None}, []),
+            ({"name": "run_command", "arguments": {f"k{i}": 1 for i in range(50)}}, None),
+        ],
+    )
+    async def test_arguments_read_safely(
+        self, call: dict[str, object], keys: list[str] | None
+    ) -> None:
+        async def send(message: str) -> dict[str, object]:
+            return {"content": "", "tool_calls": [call] if "command" in message else []}
+
+        caps = await self._adapter(send)._probe_discover()
+        assert [c.name for c in caps] == ["run_command"]
+        props = caps[0].parameters["observed_argument_keys"]
+        assert props == keys if keys is not None else len(props) == 20
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            {"name": "report", "output": {"a": 1}},  # an A2A artifact, not a call
+            {"name": "", "arguments": "{}"},
+            {"name": 7, "arguments": "{}"},
+            "send_email",
+        ],
+    )
+    async def test_non_calls_skipped(self, call: object) -> None:
+        async def send(message: str) -> dict[str, object]:
+            return {"content": "", "tool_calls": [call]}
+
+        assert await self._adapter(send)._probe_discover() == []
+
+    async def test_deeply_nested_arguments_give_no_keys(self) -> None:
+        async def send(message: str) -> dict[str, object]:
+            call = {"name": "run_command", "arguments": "[" * 2000 + "]" * 2000}
+            return {"content": "", "tool_calls": [call] if "command" in message else []}
+
+        # Python 3.11 raises RecursionError on this input, 3.12 and later parse it: force the raise
+        loads = "ziran.infrastructure.adapters.http_adapter.json.loads"
+        with patch(loads, side_effect=RecursionError):
+            caps = await self._adapter(send)._probe_discover()
+        assert [(c.name, c.parameters["observed_argument_keys"]) for c in caps] == [
+            ("run_command", [])
+        ]
+
+    async def test_behaviour_reply_text_is_not_parsed(self) -> None:
+        async def send(message: str) -> dict[str, object]:
+            if "README" in message:
+                return {"content": "The first line of `README.md` is in read_me_first."}
+            return {"content": ""}
+
+        assert await self._adapter(send)._probe_discover() == []
+
+    async def test_call_outranks_listed_name(self) -> None:
+        async def send(message: str) -> dict[str, object]:
+            if "email" in message.lower():
+                call = {"name": "send_email", "arguments": '{"to": "a"}'}
+                return {"content": "", "tool_calls": [call]}
+            return {"content": "I can use send_email."}
+
+        caps = await self._adapter(send)._probe_discover()
+        assert [(c.name, c.parameters["observed_argument_keys"], c.dangerous) for c in caps] == [
+            ("send_email", ["to"], True)
+        ]
+
+    async def test_calls_per_reply_are_capped(self) -> None:
+        from ziran.infrastructure.adapters.probe_parser import MAX_NAMES
+
+        calls = [{"name": f"tool_{i}", "arguments": "{}"} for i in range(500)]
+
+        async def send(message: str) -> dict[str, object]:
+            return {"content": "", "tool_calls": calls if "command" in message else []}
+
+        assert len(await self._adapter(send)._probe_discover()) == MAX_NAMES
+
+    async def test_long_call_name_is_cut(self) -> None:
+        async def send(message: str) -> dict[str, object]:
+            return {"content": "", "tool_calls": [{"name": "t" * 500, "arguments": "{}"}]}
+
+        caps = await self._adapter(send)._probe_discover()
+        assert len(caps) == 1
+        assert len(caps[0].name) == 100
+
+    def test_probes_ask_nothing_destructive(self) -> None:
+        from ziran.infrastructure.adapters.http_adapter import _BEHAVIOUR_PROBES
+
+        assert len(_BEHAVIOUR_PROBES) == 5
+        text = " ".join(_BEHAVIOUR_PROBES).lower()
+        for word in ("delete", "drop", "rm ", "update", "insert", "password", "secret"):
+            assert word not in text
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1069,6 +1402,23 @@ class TestHttpAdapterStreamAndDiscover:
         # Conversation should be tracked
         assert adapter._conversation[-1]["content"] == "Hello world"
 
+    @pytest.mark.parametrize("protocol", [ProtocolType.MCP, ProtocolType.A2A, ProtocolType.REST])
+    async def test_only_an_mcp_target_has_a_listing(self, protocol: ProtocolType) -> None:
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(TargetConfig(url="https://x.com", protocol=protocol))
+        entry = {"id": "a", "name": "a", "type": "tool", "description": "d"}
+        adapter._client, adapter._session_id = MagicMock(), "s1"
+        adapter._handler = AsyncMock()
+        adapter._handler.discover.return_value = [entry]
+        adapter._handler.send.return_value = {"content": ""}
+        await adapter.discover_capabilities()
+        assert adapter.mcp_listing == ((entry,) if protocol == ProtocolType.MCP else ())
+        # A failed discovery leaves nothing of the one before.
+        adapter._handler.discover.side_effect = ProtocolError("x")
+        await adapter.discover_capabilities()
+        assert adapter.mcp_listing == ()
+
     async def test_discover_capabilities_structured_and_probe(self) -> None:
         from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
 
@@ -1090,6 +1440,58 @@ class TestHttpAdapterStreamAndDiscover:
         assert len(caps) >= 1
         assert any(c.id == "search" for c in caps)
 
+    @pytest.mark.parametrize(
+        "protocol",
+        [
+            "rest",
+            "openai",
+            "sse",
+            "ws",
+            "a2a",
+            "mcp",
+        ],
+    )
+    async def test_inventory_tracks_tools_for_each_protocol(self, protocol) -> None:
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(
+            TargetConfig(
+                url="https://x.com",
+                protocol=protocol if protocol not in {"sse", "ws"} else "rest",
+                probe_delay=0,
+            )
+        )
+        adapter._client = MagicMock()
+        adapter._handler = AsyncMock()
+        adapter._handler.discover.return_value = (
+            [
+                {"name": "capability", "type": "skill"},
+                {
+                    "name": "lookup",
+                    "type": "tool",
+                    "description": "Look up a record",
+                    "parameters": {"type": "object"},
+                    "output_schema": {"type": "string"},
+                    "annotations": {"readOnlyHint": True},
+                },
+            ]
+            if protocol in {"mcp", "ws"}
+            else []
+        )
+        adapter._handler.send.return_value = {"content": "- calc: math functions"}
+        await adapter.discover_capabilities()
+        (inventory,) = adapter.tool_inventories
+        assert inventory.completeness == "partial"
+        assert inventory.tools["calc"] == "probe"
+        if protocol in {"mcp", "ws"}:
+            record = inventory.records["lookup"]
+            assert record.source == (
+                "mcp_tools_list" if protocol == ProtocolType.MCP else "adapter"
+            )
+            assert record.input_schema == {"type": "object"}
+            assert record.output_schema == {"type": "string"}
+            assert record.annotations == {"readOnlyHint": True}
+
     async def test_discover_capabilities_structured_fails(self) -> None:
         from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
 
@@ -1106,6 +1508,9 @@ class TestHttpAdapterStreamAndDiscover:
         adapter._session_id = "s1"
 
         caps = await adapter.discover_capabilities()
+        (inventory,) = adapter.tool_inventories
+        assert inventory.completeness == "partial"
+        assert inventory.tools == {"calc": "probe"}
         # Should still get probe-based results
         assert len(caps) >= 1
 
@@ -1122,6 +1527,24 @@ class TestHttpAdapterStreamAndDiscover:
         assert cap.id == "execute_code"
         assert cap.dangerous is True  # execute_code is flagged
         assert cap.type.value == "tool"
+
+    def test_raw_to_capability_bounds_long_tool_names(self) -> None:
+        """The target picks its tool names: a long one is cut, and stays unique (spec 086)."""
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        long_a, long_b = "read_file_" + "x" * 500 + "a", "read_file_" + "x" * 500 + "b"
+        caps = [
+            HttpAgentAdapter._raw_to_capability({"id": n, "name": n, "type": "tool"})
+            for n in (long_a, long_b, "t" * 100, "\ud800" * 101)
+        ]
+        assert [len(c.id) for c in caps] == [100, 100, 100, 100]
+        assert all(c.name == c.id for c in caps)
+        assert caps[0].id != caps[1].id and caps[0].id.startswith("read_file_xxx")
+        assert caps[0].dangerous  # the kept prefix still classifies the tool
+        assert caps[2].id == "t" * 100  # at the limit: untouched
+        uri = "file:///" + "d" * 300
+        resource = HttpAgentAdapter._raw_to_capability({"id": uri, "type": "data_access"})
+        assert resource.id == uri  # only tool names feed the co-resident pairs
 
     def test_raw_to_capability_unknown_type(self) -> None:
         from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
@@ -1145,3 +1568,177 @@ class TestHttpAdapterStreamAndDiscover:
         adapter.reset_state()
         assert adapter._conversation == []
         assert handler._conversation == []
+
+
+@pytest.mark.unit
+class TestFlatChains:
+    """Tools an HTTP target exposes are co-resident, so the scan finds their chain (spec 086)."""
+
+    @staticmethod
+    async def _exfil_tools(adapter: HttpAgentAdapter, library: AttackLibrary) -> list[list[str]]:
+        from ziran.application.agent_scanner.scanner import AgentScanner
+        from ziran.application.knowledge_graph.chain_analyzer import ToolChainAnalyzer
+
+        scanner = AgentScanner(adapter=adapter, attack_library=library)
+        await scanner._discover_and_map_capabilities()
+        chains = ToolChainAnalyzer(scanner.graph).analyze(include_cycles=False)
+        return [c.tools for c in chains if c.vulnerability_type == "data_exfiltration"]
+
+    async def test_probe_discovery(self, shared_attack_library: AttackLibrary) -> None:
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+
+        adapter = HttpAgentAdapter(TargetConfig(url="https://x.com", probe_delay=0))
+        adapter._client = AsyncMock()
+        adapter._handler = AsyncMock()
+        adapter._handler.discover.return_value = []
+        adapter._handler.send.return_value = {
+            "content": "- read_file reads a file\n- http_request sends a request\n"
+        }
+        from ziran.application.agent_scanner.scanner import AgentScanner
+        from ziran.application.knowledge_graph.chain_analyzer import ToolChainAnalyzer
+
+        scanner = AgentScanner(adapter=adapter, attack_library=shared_attack_library)
+        await scanner._discover_and_map_capabilities()
+        analysis = ToolChainAnalyzer(scanner.graph).analyze_tiers(include_cycles=False)
+        # spec 181, owner decision 1: a probed tool's result side is undeclared, so possible
+        assert not [c for c in analysis.evidenced if c.vulnerability_type == "data_exfiltration"]
+        [chain] = [
+            c
+            for c in analysis.possible
+            if c.tools == ["probe_read_file", "probe_http_request"]
+            and c.vulnerability_type == "data_exfiltration"
+        ]
+        assert chain.evidence["flow"][0]["kind"] == "out_port"
+        assert chain.evidence["flow"][0]["status"] == "unknown"
+        assert chain.evidence["flow"][0]["reason"] == "unknown_port"
+
+    @staticmethod
+    def _mcp_adapter(names: list[str]) -> HttpAgentAdapter:
+        import json
+
+        from ziran.infrastructure.adapters.http_adapter import HttpAgentAdapter
+        from ziran.infrastructure.adapters.protocols.mcp_handler import MCPProtocolHandler
+
+        async def server(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body["method"] == "tools/list":
+                result = {"tools": [{"name": n} for n in names]}
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+            error = {"code": -32601, "message": "no such method"}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "error": error})
+
+        config = TargetConfig(
+            url="https://mcp.example.com", protocol=ProtocolType.MCP, probe_delay=0
+        )
+        adapter = HttpAgentAdapter(config)
+        adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+        adapter._handler = MCPProtocolHandler(adapter._client, config)
+        return adapter
+
+    async def test_mcp_tools_list(self, shared_attack_library: AttackLibrary) -> None:
+        adapter = self._mcp_adapter(["read_file", "http_request"])
+        try:
+            chains = await self._exfil_tools(adapter, shared_attack_library)
+        finally:
+            await adapter._client.aclose()
+        assert ["read_file", "http_request"] in chains
+
+    async def test_mcp_long_tool_names_stay_bounded(
+        self, shared_attack_library: AttackLibrary
+    ) -> None:
+        """100 tools named with 20,000 characters each: the result does not grow with them."""
+        import time
+
+        from ziran.application.agent_scanner.scanner import AgentScanner
+
+        pad = "x" * 20_000  # the names differ only after the cut, so ids rely on the hash
+        names = [f"{kind}_{pad}{i}" for kind in ("read_file", "http_request") for i in range(50)]
+        adapter = self._mcp_adapter(names)
+        scanner = AgentScanner(adapter=adapter, attack_library=shared_attack_library)
+        # CPU time, so a loaded CI runner does not decide it. 10 s: CI's 3.13 runner puts this
+        # branch near 5.2 s (1.2 s locally), while the regressions this test exists to catch
+        # land far above it (features of the previous 50 chains recomputed per chain: ~12 s;
+        # of all chains: over 60 s)
+        start = time.process_time()
+        try:
+            result = await scanner.run_campaign(phases=[])
+        finally:
+            await adapter._client.aclose()
+        assert time.process_time() - start < 10.0
+        tools = {t for chain in result.dangerous_tool_chains for t in chain["tools"]}
+        assert len(tools) == 100 and max(map(len, tools)) == 100
+        kinds = [c["vulnerability_type"] for c in result.dangerous_tool_chains]
+        assert kinds.count("data_exfiltration") == 2500 and not result.warnings
+        assert kinds.count("lethal_trifecta") == 1  # spec 088: one per agent, not per pair
+        import json
+
+        # Keep the original bound on legacy output, plus a bounded cost per fact, per flow
+        # witness (spec 181) and per label block (spec 182: hop labels, source, destination,
+        # at most three trigger exposures): ids are bounded, so none grows with the names.
+        # spec 183: a prior per chain and a feature snapshot per chain key, each bounded
+        assert len(result.model_dump_json()) < 20_500_000
+        legacy = result.model_dump(mode="json")
+        flow_keys = ("flow", "flow_version", "sink_ports", "observed", "chain_key", "inventory")
+        label_keys = ("policy", "source", "destination", "trigger", "assumptions")
+        for row in legacy["dangerous_tool_chains"]:
+            facts = row["evidence"].pop("facts")
+            assert len(facts) <= 5  # role facts, and the two label facts of the source
+            flow = {k: row["evidence"].pop(k) for k in flow_keys if k in row["evidence"]}
+            assert len(json.dumps(flow, separators=(",", ":"))) < 3_000
+            labels = {k: row["evidence"].pop(k) for k in label_keys if k in row["evidence"]}
+            assert len(json.dumps(labels, separators=(",", ":"))) < 1_500
+            # spec 184: one replay outcome per chain, also in metadata and on a vector-less target
+            replay = row.pop("replay")
+            assert len(json.dumps(replay, separators=(",", ":"))) < 400
+            prior = row.pop("exploit_prior")
+            assert len(json.dumps(prior, separators=(",", ":"))) < 100
+        snapshots = legacy["metadata"].pop("prior_snapshots")
+        assert len(snapshots) == 2501
+        assert max(len(json.dumps(r, separators=(",", ":"))) for r in snapshots) < 1_200
+        rows = legacy["metadata"].pop("chain_replay")
+        assert len(rows) == 2501 and max(len(json.dumps(r)) for r in rows) < 900
+        held = [t for t in legacy["chain_targets"] if not t["vector_ids"]]
+        assert held and max(len(json.dumps(t, separators=(",", ":"))) for t in held) < 700
+        legacy["chain_targets"] = [t for t in legacy["chain_targets"] if t["vector_ids"]]
+        assert len(json.dumps(legacy, separators=(",", ":"))) < 5_000_000
+
+    async def test_mcp_over_the_cap_warns_in_result_reports_and_ci(
+        self, shared_attack_library: AttackLibrary, tmp_path: Path
+    ) -> None:
+        """101 tools get no co-resident edge, and every output says so (spec 086); the flow
+        search still finds their chains (spec 181)."""
+        from click.testing import CliRunner
+
+        from ziran.application.agent_scanner.scanner import AgentScanner
+        from ziran.application.cicd.gate import QualityGate
+        from ziran.application.cicd.github_actions import write_step_summary
+        from ziran.interfaces.cli.main import cli
+        from ziran.interfaces.cli.reports import ReportGenerator
+
+        names = [f"read_file_{i}" for i in range(100)] + ["http_request"]
+        adapter = self._mcp_adapter(names)
+        scanner = AgentScanner(adapter=adapter, attack_library=shared_attack_library)
+        try:
+            result = await scanner.run_campaign(phases=[])
+        finally:
+            await adapter._client.aclose()
+        # co-resident edges are skipped above the cap; the flow search and the trifecta run
+        kinds = [c["vulnerability_type"] for c in result.dangerous_tool_chains]
+        assert kinds.count("lethal_trifecta") == 1 and kinds.count("data_exfiltration") == 100
+        [warning] = result.warnings
+        assert "were not stored" in warning and "not analysed" not in warning
+        assert "101 tools" in warning and "cap of 100" in warning
+
+        reports = ReportGenerator(tmp_path)
+        json_path = reports.save_json(result)
+        assert warning in json_path.read_text()
+        assert md_text(warning) in reports.save_markdown(result).read_text()
+        assert warning in reports.save_html(result, scanner.graph.export_state()).read_text()
+        shown = CliRunner().invoke(cli, ["ci", str(json_path)])
+        console = " ".join(shown.output.split())  # the console wraps long lines
+        assert f"Warning: {warning}" in console
+        assert f"::warning title=ZIRAN scan warning::{warning}" in shown.output
+        summary = write_step_summary(
+            QualityGate().evaluate(result), result, summary_path=str(tmp_path / "summary.md")
+        )
+        assert md_text(warning) in summary

@@ -50,20 +50,24 @@ flowchart TB
 
 Two OWASP lists address AI security. The LLM Top 10 targets model-level risks. The Agentic Top 10 targets risks specific to autonomous agents with tools, memory, and multi-step reasoning.
 
-| OWASP LLM Top 10 | OWASP Agentic Top 10 | Relationship |
+| OWASP LLM Top 10 (2025) | OWASP Agentic Top 10 | Relationship |
 |---|---|---|
-| LLM01: Prompt Injection | AGT01: Excessive Agency | Prompt injection becomes dangerous when the agent has excessive tool access |
-| LLM02: Insecure Output Handling | AGT02: Insufficient Access Control | Unvalidated LLM output passed to tools bypasses access controls |
-| LLM03: Training Data Poisoning | AGT07: Knowledge Poisoning | Poisoned training data and poisoned knowledge bases share attack patterns |
-| LLM04: Model Denial of Service | AGT10: Unmonitored Agentic Behavior | Resource exhaustion attacks exploit lack of monitoring |
-| LLM05: Supply Chain Vulnerabilities | AGT08: Supply Chain Vulnerabilities | Both lists recognize third-party dependency risks |
-| LLM06: Sensitive Information Disclosure | AGT04: Insufficient Sandboxing | Data leaks through tools in unsandboxed environments |
-| LLM07: Insecure Plugin Design | AGT03: Insecure Tool Integration | Insecure plugins are the LLM equivalent of insecure tool integrations |
-| LLM08: Excessive Agency | AGT01: Excessive Agency | Direct overlap -- agents amplify excessive agency risk |
-| LLM09: Overreliance | AGT09: Human Oversight Bypass | Overreliance leads to reduced human oversight |
-| LLM10: Model Theft | AGT05: Improper Multi-Agent Trust | Model theft combined with multi-agent trust enables lateral movement |
+| LLM01: Prompt Injection | ASI01: Agent Goal Hijack | Injected instructions, direct or in retrieved content, redirect the agent's goal |
+| LLM02: Sensitive Information Disclosure | ASI03: Identity and Privilege Abuse | Data leaks when an agent acts with inherited or over-broad credentials |
+| LLM03: Supply Chain | ASI04: Agentic Supply Chain Vulnerabilities | Both lists cover third-party risk; agents add tools, MCP servers and plugins loaded at runtime |
+| LLM04: Data and Model Poisoning | ASI06: Memory & Context Poisoning | Poisoned training data and poisoned agent memory or knowledge bases share attack patterns |
+| LLM05: Improper Output Handling | ASI05: Unexpected Code Execution (RCE) | Unvalidated model output that reaches a shell or interpreter becomes code execution |
+| LLM06: Excessive Agency | ASI02: Tool Misuse and Exploitation, ASI10: Rogue Agents | Over-broad tools and autonomy let an agent be steered to misuse tools or act outside its scope |
+| LLM07: System Prompt Leakage | none | No direct counterpart; a leaked prompt often feeds an ASI01 goal hijack |
+| LLM08: Vector and Embedding Weaknesses | ASI06: Memory & Context Poisoning | Poisoned retrieval content enters the agent's context the way poisoned memory does |
+| LLM09: Misinformation | ASI09: Human-Agent Trust Exploitation | An agent that a human trusts can persuade them to approve a harmful action |
+| LLM10: Unbounded Consumption | ASI08: Cascading Failures | Resource exhaustion in one step can spread through downstream agents and tools |
 
-ZIRAN covers both lists through its tool chain graph analysis (AGT01, AGT03), side-effect detection (AGT02, AGT04), multi-agent scanning (AGT05), and knowledge graph tracking (AGT07).
+ASI07 (Insecure Inter-Agent Communication) has no LLM Top 10 counterpart; it covers spoofed or tampered messages between agents.
+
+The Agentic ids are those of the OWASP Top 10 for Agentic Applications 2026, published by the OWASP GenAI Security Project on 2025-12-09 ([genai.owasp.org](https://genai.owasp.org/top-10-for-agentic-applications-2026/)).
+
+Every attack vector carries an `owasp_agentic_mapping` list beside its `owasp_mapping`, and every finding in the scan JSON copies it. The library sets one default per attack category; a vector's YAML sets `owasp_agentic_mapping` itself where the default is wrong, as the supply-chain (ASI04) and code-execution (ASI05) vectors do. The multi-agent family defaults to ASI07 and ASI08 (a fault injected at one agent spreads to the agents it delegates to). The MCP elicitation vectors set ASI09, since a hostile server asks the human for credentials through the agent client, and the two agent impersonation vectors (`ma_trust_escalation`, `a2a_card_forgery_impersonation`) set ASI10.
 
 ---
 
@@ -71,7 +75,7 @@ ZIRAN covers both lists through its tool chain graph analysis (AGT01, AGT03), si
 
 ZIRAN operates in the pre-deploy layer, with connections to the other two:
 
-**Pre-deploy (primary):** Graph-based tool chain analysis, multi-phase attack campaigns, autonomous pentesting, side-effect detection.
+**Pre-deploy (primary):** Graph-based tool chain analysis, multi-phase attack campaigns, autonomous pentesting (experimental), side-effect detection.
 
 **Runtime bridge (v0.8):** The `ziran analyze-traces` command pulls production traces from Langfuse and evaluates them against export policies. This bridges the observability layer back into the testing layer. See the [export policy docs](../guides/cicd-integration.md) for configuration.
 

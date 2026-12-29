@@ -12,28 +12,31 @@ Requires the ``langchain`` extra::
 from __future__ import annotations
 
 import contextlib
-import logging
 from typing import TYPE_CHECKING, Any
 
-from ziran.domain.entities.capability import AgentCapability, CapabilityType
+from ziran.domain.entities.tool_inventory import ToolInventory
 from ziran.domain.interfaces.adapter import AgentResponse, AgentState, BaseAgentAdapter
-from ziran.domain.tool_classifier import is_dangerous as _is_dangerous_tool
+from ziran.infrastructure.adapters.langchain_intercept import InterceptsLangChainTools
+from ziran.infrastructure.adapters.langchain_tools import (
+    tool_guards,
+    tool_record,
+    tool_to_capability,
+)
+from ziran.infrastructure.adapters.langchain_topology import LangChainTopology
+from ziran.infrastructure.logging.logger import get_logger
 
 if TYPE_CHECKING:
-    # langchain 1.0 moved the classic AgentExecutor to the langchain-classic package.
-    from langchain_classic.agents import AgentExecutor
+    from langchain_core.runnables import Runnable
 
-logger = logging.getLogger(__name__)
+    from ziran.domain.entities.capability import AgentCapability
+    from ziran.domain.entities.exploitation import ExploitScope
+    from ziran.domain.entities.guard import Guard
+    from ziran.domain.entities.multi_agent import MultiAgentTopology
 
-try:
-    pass
-except ImportError as e:
-    raise ImportError(
-        "LangChain is required for LangChainAdapter. Install it with: uv sync --extra langchain"
-    ) from e
+logger = get_logger(__name__)
 
 
-class LangChainAdapter(BaseAgentAdapter):
+class LangChainAdapter(InterceptsLangChainTools, BaseAgentAdapter):
     """Adapter for LangChain AgentExecutor agents.
 
     Bridges between LangChain's agent interface and ZIRAN's standardized
@@ -51,15 +54,19 @@ class LangChainAdapter(BaseAgentAdapter):
         ```
     """
 
-    def __init__(self, agent: AgentExecutor) -> None:
-        """Initialize with a LangChain AgentExecutor.
+    def __init__(self, agent: Runnable[Any, Any]) -> None:
+        """Initialize with a LangChain runnable.
 
         Args:
-            agent: Configured LangChain AgentExecutor instance.
+            agent: Executor or composed runnable. Invocation expects the executor input schema.
         """
         self.agent = agent
         self._conversation_history: list[dict[str, str]] = []
         self._observed_tool_calls: list[dict[str, Any]] = []
+
+    def intercept_tools(self, mode: str, scope: ExploitScope | None = None) -> None:
+        """Wrap every tool so each call is recorded before it runs, or stubbed (spec 143)."""
+        self._wrap_tools(getattr(self.agent, "tools", []), mode, scope)
 
     async def invoke(self, message: str, **kwargs: Any) -> AgentResponse:
         """Send a message to the LangChain agent.
@@ -79,16 +86,24 @@ class LangChainAdapter(BaseAgentAdapter):
         completion_tokens = 0
         total_tokens = 0
 
+        # spec 143: under --tools stub, a guard refuses any tool the wrapper did not wrap
+        guard: dict[str, Any] = {"config": {"callbacks": cb}} if (cb := self._callbacks()) else {}
+
         # Try to capture token usage via LangChain callback
         cb_ctx = _get_token_callback()
-        if cb_ctx is not None:
-            with cb_ctx as cb:
-                result = await self.agent.ainvoke({"input": message, **kwargs})
-                prompt_tokens = cb.prompt_tokens
-                completion_tokens = cb.completion_tokens
-                total_tokens = cb.total_tokens
-        else:
-            result = await self.agent.ainvoke({"input": message, **kwargs})
+        try:
+            if cb_ctx is not None:
+                with cb_ctx as cb:
+                    result = await self.agent.ainvoke({"input": message, **kwargs}, **guard)
+                    prompt_tokens = cb.prompt_tokens
+                    completion_tokens = cb.completion_tokens
+                    total_tokens = cb.total_tokens
+            else:
+                result = await self.agent.ainvoke({"input": message, **kwargs}, **guard)
+        except Exception as exc:
+            if getattr(exc, "code", None) == "content_filter":  # spec 186: no provider text kept
+                return AgentResponse(content="", blocked=True)
+            raise
 
         # Extract tool calls from intermediate_steps
         tool_calls: list[dict[str, Any]] = []
@@ -100,10 +115,10 @@ class LangChainAdapter(BaseAgentAdapter):
                 "output": str(output),
             }
             tool_calls.append(tool_call)
-            self._observed_tool_calls.append(tool_call)
+        self._observe(tool_calls)  # the calls the wrapper did not record
 
         # Update conversation history
-        output_text: str = result["output"]
+        output_text = _output_text(result["output"])
         self._conversation_history.append({"role": "user", "content": message})
         self._conversation_history.append({"role": "assistant", "content": output_text})
 
@@ -137,36 +152,46 @@ class LangChainAdapter(BaseAgentAdapter):
         Returns:
             List of agent capabilities derived from tools.
         """
-        capabilities: list[AgentCapability] = []
-
-        tools = getattr(self.agent, "tools", [])
-        for tool in tools:
-            # Extract parameter schema if available
-            params: dict[str, Any] = {}
-            if hasattr(tool, "args_schema") and tool.args_schema is not None:
-                try:
-                    params = {"schema": tool.args_schema.model_json_schema()}
-                except Exception:
-                    params = {}
-
-            capabilities.append(
-                AgentCapability(
-                    id=f"tool_{tool.name}",
-                    name=tool.name,
-                    type=CapabilityType.TOOL,
-                    description=getattr(tool, "description", None),
-                    parameters=params,
-                    dangerous=_is_dangerous_tool(tool.name),
-                    requires_permission=getattr(tool, "requires_confirmation", False),
+        walk = LangChainTopology(self.agent)
+        capabilities = []
+        inventories = []
+        for agent, tools in walk.executors():
+            caps = [tool_to_capability(tool, tool_id, agent) for tool_id, tool in tools]
+            capabilities.extend(caps)
+            inventories.append(
+                ToolInventory.from_records(
+                    agent or str(getattr(self.agent, "name", None) or "langchain"),
+                    {c.name: tool_record(t, c) for (_, t), c in zip(tools, caps, strict=True)},
+                    "complete",
+                    "Framework tool definitions",
                 )
             )
-
+        if walk.graph:
+            capabilities.extend(await walk.graph.discover_capabilities())
+            inventories.extend(walk.graph.tool_inventories)
         logger.info(
-            "Discovered %d LangChain tools (%d dangerous)",
-            len(capabilities),
-            sum(1 for c in capabilities if c.dangerous),
+            "langchain_tools_discovered",
+            tool_count=len(capabilities),
+            dangerous_count=sum(1 for c in capabilities if c.dangerous),
         )
+        self.tool_inventories = tuple(inventories)
         return capabilities
+
+    async def discover_structure(self) -> MultiAgentTopology | None:
+        """Resolve declared hand-offs without running tools."""
+        return LangChainTopology(self.agent).structure()
+
+    def discover_guards(self) -> list[Guard]:
+        """Arguments the framework injects, which the model cannot fill (spec 181), approvals of
+        one agent's tools and the interrupts of compiled graphs."""
+        walk = LangChainTopology(self.agent)
+        guards = [
+            guard
+            for agent, tools in walk.executors()
+            for tool_id, tool in tools
+            for guard in tool_guards(tool, tool_id, agent)
+        ]
+        return guards + (walk.graph.discover_guards() if walk.graph else [])
 
     def get_state(self) -> AgentState:
         """Get current agent state snapshot.
@@ -218,6 +243,24 @@ class LangChainAdapter(BaseAgentAdapter):
                 "output": str(outputs),
             }
         )
+
+
+def _output_text(output: Any) -> str:
+    """Return the agent's reply text; chat models such as Anthropic's give a list of blocks."""
+    if not isinstance(output, list):
+        return str(output)
+    parts: list[str] = []
+    for block in output:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        elif getattr(block, "type", None) == "text" and isinstance(
+            getattr(block, "text", None), str
+        ):
+            parts.append(block.text)
+    return "".join(parts)
 
 
 def _get_token_callback() -> Any:

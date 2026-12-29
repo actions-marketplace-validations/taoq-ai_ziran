@@ -34,6 +34,9 @@ ENV/
 # nested example projects keep their own locks out of git.
 examples/uv.lock
 
+# Node (examples/33-typescript-agents)
+node_modules/
+
 # IDE
 .idea/
 .vscode/
@@ -70,11 +73,20 @@ site/
 
 # Output
 reports/
+# External benchmark inputs (spec 062): never committed
+/downloads/external-eval/
 ziran_results/
 ziran-results.sarif
+.ziran/scan_cache/
+.ziran/trace_cache/
 .claude/
+!/.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/speckit-plan/
+/.claude/skills/speckit-plan/*
+!/.claude/skills/speckit-plan/SKILL.md
 
-# Web UI
-ziran/interfaces/web/static/
-ui/node_modules/
-ui/dist/
+# Hybrid request files hold rendered benchmark or user text (spec 064)
+*.requests.jsonl

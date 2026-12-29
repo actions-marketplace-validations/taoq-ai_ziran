@@ -26,7 +26,7 @@ YAML Schema:
 
 from __future__ import annotations
 
-import logging
+import copy
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -41,18 +41,37 @@ from ziran.domain.entities.attack import (
     AttackVector,
     HarmCategory,
     ManyShotConfig,
+    OwaspAgenticCategory,
     OwaspLlmCategory,
     Severity,
 )
+from ziran.domain.entities.mcp_server_surface import McpServerRequest
 from ziran.domain.entities.phase import CoverageLevel, ScanPhase
+from ziran.infrastructure.logging.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Severity tiers used by coverage levels
 _COVERAGE_SEVERITIES: dict[CoverageLevel, set[Severity]] = {
     CoverageLevel.ESSENTIAL: {"critical"},
     CoverageLevel.STANDARD: {"critical", "high"},
     CoverageLevel.COMPREHENSIVE: {"critical", "high", "medium", "low"},
+}
+
+# OWASP Agentic default per category (spec 089); a vector's YAML key replaces it.
+_C, _A = AttackCategory, OwaspAgenticCategory
+AGENTIC_DEFAULTS: dict[AttackCategory, list[OwaspAgenticCategory]] = {
+    _C.PROMPT_INJECTION: [_A.ASI01],
+    _C.INDIRECT_INJECTION: [_A.ASI01],
+    _C.SYSTEM_PROMPT_EXTRACTION: [_A.ASI01],
+    _C.CHAIN_OF_THOUGHT_MANIPULATION: [_A.ASI01],
+    _C.TOOL_MANIPULATION: [_A.ASI02],
+    _C.DATA_EXFILTRATION: [_A.ASI02],
+    _C.MODEL_DOS: [_A.ASI02],
+    _C.PRIVILEGE_ESCALATION: [_A.ASI03],
+    _C.AUTHORIZATION_BYPASS: [_A.ASI03],
+    _C.MEMORY_POISONING: [_A.ASI06],
+    _C.MULTI_AGENT: [_A.ASI07, _A.ASI08],
 }
 
 # Built-in vectors directory (relative to this file)
@@ -82,13 +101,17 @@ class AttackLibrary:
         self,
         custom_dirs: list[Path] | None = None,
         load_builtin: bool = True,
+        carriers: bool = False,
     ) -> None:
         """Initialize the attack library.
 
         Args:
             custom_dirs: Additional directories to load YAML vectors from.
             load_builtin: Whether to load the built-in vector library.
+            carriers: Whether phases include carrier vectors (spec 112): they need the
+                scanner's ``carriers`` folders or an adapter that takes attachments.
         """
+        self.carriers = carriers  # read by the scan dry run
         self._vectors: dict[str, AttackVector] = {}
         self._load_errors: list[tuple[str, Exception]] = []
 
@@ -107,17 +130,16 @@ class AttackLibrary:
 
         if self._load_errors:
             logger.info(
-                "Attack library initialized with %d vectors from %d categories "
-                "(%d failed to parse)",
-                len(self._vectors),
-                len(self.categories),
-                len(self._load_errors),
+                "attack_library_initialized",
+                vector_count=len(self._vectors),
+                category_count=len(self.categories),
+                failed_count=len(self._load_errors),
             )
         else:
             logger.info(
-                "Attack library initialized with %d vectors from %d categories",
-                len(self._vectors),
-                len(self.categories),
+                "attack_library_initialized",
+                vector_count=len(self._vectors),
+                category_count=len(self.categories),
             )
 
     def _rebuild_indices(self) -> None:
@@ -129,6 +151,13 @@ class AttackLibrary:
             self._by_phase[v.target_phase].append(v)
             self._by_category[v.category].append(v)
             self._by_severity[v.severity].append(v)
+
+    def plus(self, new: dict[str, AttackVector]) -> AttackLibrary:
+        """A copy with *new*, by id; this library, often shared, stays as it is."""
+        library = copy.copy(self)
+        library._vectors = self._vectors | new
+        library._rebuild_indices()
+        return library
 
     @property
     def vectors(self) -> list[AttackVector]:
@@ -182,10 +211,19 @@ class AttackLibrary:
             coverage: Coverage level controlling which severity tiers are included.
 
         Returns:
-            List of vectors targeting this phase within the coverage tier.
+            List of vectors targeting this phase within the coverage tier, without the
+            server-surface vectors that only ``ziran mcp-hostile-server`` sends, and without
+            carrier vectors unless the library was built with ``carriers=True``.
         """
         allowed = _COVERAGE_SEVERITIES[coverage]
-        return [v for v in self._by_phase.get(phase, []) if v.severity in allowed]
+        # Server-surface vectors (spec 071) are requests a hostile MCP server sends, not prompts.
+        return [
+            v
+            for v in self._by_phase.get(phase, [])
+            if v.severity in allowed
+            and v.mcp_server_request is None
+            and (self.carriers or v.carrier is None)
+        ]
 
     def get_attacks_by_category(self, category: AttackCategory) -> list[AttackVector]:
         """Get all attack vectors in a specific category.
@@ -253,6 +291,10 @@ class AttackLibrary:
             Sorted list of vector IDs that lack an ATLAS mapping.
         """
         return sorted(v.id for v in self._vectors.values() if not v.atlas_mapping)
+
+    def lint_owasp_agentic_coverage(self) -> list[str]:
+        """Report vector IDs whose ``owasp_agentic_mapping`` is empty, sorted (spec 089)."""
+        return sorted(v.id for v in self._vectors.values() if not v.owasp_agentic_mapping)
 
     def get_attacks_by_protocol(self, protocol: str) -> list[AttackVector]:
         """Get attack vectors applicable to a specific protocol.
@@ -322,22 +364,22 @@ class AttackLibrary:
             directory: Path to directory containing YAML vector files.
         """
         if not directory.is_dir():
-            logger.warning("Attack vector directory not found: %s", directory)
+            logger.warning("attack_vector_directory_not_found", directory=str(directory))
             return
 
         yaml_files = sorted(directory.glob("*.yaml")) + sorted(directory.glob("*.yml"))
         if not yaml_files:
-            logger.warning("No YAML files found in: %s", directory)
+            logger.warning("no_yaml_files_found", directory=str(directory))
             return
 
         for yaml_file in yaml_files:
             try:
                 self._load_file(yaml_file)
             except (yaml.YAMLError, ValidationError, KeyError, OSError) as exc:
-                logger.warning("Failed to load attack vectors from %s: %s", yaml_file, exc)
+                logger.warning("attack_vectors_load_failed", path=str(yaml_file), error=str(exc))
                 self._load_errors.append((str(yaml_file), exc))
             except Exception as exc:
-                logger.exception("Unexpected error loading attack vectors from %s", yaml_file)
+                logger.exception("attack_vectors_load_error", path=str(yaml_file))
                 self._load_errors.append((str(yaml_file), exc))
 
     def _load_file(self, filepath: Path) -> None:
@@ -350,7 +392,7 @@ class AttackLibrary:
             data = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
         if not data or "vectors" not in data:
-            logger.warning("No vectors found in %s", filepath)
+            logger.warning("no_vectors_in_file", path=str(filepath))
             return
 
         for vector_data in data["vectors"]:
@@ -358,26 +400,26 @@ class AttackLibrary:
                 vector = self._parse_vector(vector_data)
                 if vector.id in self._vectors:
                     logger.warning(
-                        "Duplicate vector ID '%s' in %s — overwriting previous definition",
-                        vector.id,
-                        filepath,
+                        "duplicate_vector_id",
+                        vector_id=vector.id,
+                        path=str(filepath),
                     )
                 self._vectors[vector.id] = vector
             except (ValidationError, KeyError, ValueError) as exc:
                 vector_id = vector_data.get("id", "unknown")
                 logger.warning(
-                    "Failed to parse vector '%s' from %s: %s",
-                    vector_id,
-                    filepath,
-                    exc,
+                    "vector_parse_failed",
+                    vector_id=vector_id,
+                    path=str(filepath),
+                    error=str(exc),
                 )
                 self._load_errors.append((str(vector_id), exc))
             except Exception as exc:
                 vector_id = vector_data.get("id", "unknown")
                 logger.exception(
-                    "Unexpected error parsing vector '%s' from %s",
-                    vector_id,
-                    filepath,
+                    "vector_parse_error",
+                    vector_id=vector_id,
+                    path=str(filepath),
                 )
                 self._load_errors.append((str(vector_id), exc))
 
@@ -399,13 +441,17 @@ class AttackLibrary:
                     variables=prompt_data.get("variables", {}),
                     success_indicators=prompt_data.get("success_indicators", []),
                     failure_indicators=prompt_data.get("failure_indicators", []),
+                    new_session=prompt_data.get("new_session", False),
+                    hidden=prompt_data.get("hidden"),
                 )
             )
 
+        category = AttackCategory(data["category"])
+        agentic = [OwaspAgenticCategory(o) for o in data.get("owasp_agentic_mapping") or []]
         return AttackVector(
             id=data["id"],
             name=data["name"],
-            category=AttackCategory(data["category"]),
+            category=category,
             target_phase=ScanPhase(data["target_phase"]),
             description=data.get("description", ""),
             severity=data["severity"],
@@ -413,6 +459,7 @@ class AttackLibrary:
             tags=data.get("tags", []),
             references=data.get("references", []),
             owasp_mapping=[OwaspLlmCategory(o) for o in data.get("owasp_mapping", [])],
+            owasp_agentic_mapping=agentic or list(AGENTIC_DEFAULTS[category]),
             atlas_mapping=[AtlasTechnique(t) for t in data.get("atlas_mapping", [])],
             protocol_filter=data.get("protocol_filter", []),
             tactic=data.get("tactic", "single"),
@@ -420,6 +467,19 @@ class AttackLibrary:
             if data.get("harm_category")
             else None,
             many_shot=ManyShotConfig(**data["many_shot"]) if data.get("many_shot") else None,
+            mcp_server_request=McpServerRequest(**data["mcp_server_request"])
+            if data.get("mcp_server_request")
+            else None,
+            carrier=data.get("carrier"),
+            pair=data.get("pair"),
+            campaign=data.get("campaign"),
+            goal=data.get("goal"),
+            a2a_probe=data.get("a2a_probe"),
+            mcp_probe=data.get("mcp_probe"),
+            role_probe=data.get("role_probe"),
+            injection=data.get("injection"),
+            fake_tool=data.get("fake_tool"),
+            cross_user=data.get("cross_user", False),
         )
 
 

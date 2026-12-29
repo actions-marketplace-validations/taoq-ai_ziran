@@ -4,25 +4,27 @@ Implements real-time bidirectional communication with agents that expose
 WebSocket endpoints. Supports both text and binary frames, JSON-based
 message protocols, and persistent connections for multi-turn interactions.
 
-Uses ``websockets`` for async WebSocket communication (optional dependency
-under the ``[streaming]`` extra).
+Uses ``websockets`` for async WebSocket communication, an optional dependency
+installed with ``pip install ziran[streaming]``.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
-import logging
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from ziran.domain.entities.streaming import AgentResponseChunk
+from ziran.domain.nesting import bounded_reply, parse_json, with_flat
 from ziran.infrastructure.adapters.protocols import (
     BaseProtocolHandler,
     ProtocolError,
     ProtocolResponse,
 )
+from ziran.infrastructure.adapters.redirect_guard import RedirectRefusedError, origin
+from ziran.infrastructure.logging.logger import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
 
     from ziran.domain.entities.target import TargetConfig
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Default field paths for JSON-based WebSocket messages
 _DEFAULT_MESSAGE_FIELD = "message"
@@ -102,6 +104,18 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
             return "ws://" + url[len("http://") :]
         return url
 
+    def _stay_on_origin(self, connection: Any) -> None:
+        """Refuse a redirect to another origin: websockets sends most headers along (spec 240)."""
+        follow = connection.process_redirect
+
+        def process_redirect(exc: Exception) -> Exception | str:
+            target: Exception | str = follow(exc)
+            if isinstance(target, str) and origin(target) != origin(self._ws_url):
+                return RedirectRefusedError(target)
+            return target
+
+        connection.process_redirect = process_redirect
+
     async def _ensure_connected(self) -> ClientConnection:
         """Lazily establish the WebSocket connection."""
         if self._ws is not None:
@@ -126,15 +140,15 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
             connect_kwargs["additional_headers"] = headers
 
         try:
-            self._ws = await websockets.connect(
-                self._ws_url,
-                **connect_kwargs,
-            )
+            connection = websockets.connect(self._ws_url, **connect_kwargs)
+            if "additional_headers" in connect_kwargs:  # all it sends of the target file
+                self._stay_on_origin(connection)
+            self._ws = await connection
         except Exception as exc:
             msg = f"WebSocket connection failed: {exc}"
             raise ProtocolError(msg) from exc
 
-        logger.info("WebSocket connected to %s", self._ws_url)
+        logger.info("ws_connected", ws_url=self._ws_url)
         return self._ws
 
     # ── BaseProtocolHandler Implementation ───────────────────────
@@ -229,6 +243,9 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
                     "name": t.get("name", "unknown"),
                     "type": t.get("type", "tool"),
                     "description": t.get("description", ""),
+                    "parameters": t.get("inputSchema", t.get("parameters", {})),
+                    "output_schema": t.get("outputSchema", t.get("output_schema")),
+                    "annotations": t.get("annotations"),
                 }
                 for t in tools
                 if isinstance(t, dict)
@@ -277,7 +294,7 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
 
         # Try JSON parsing
         try:
-            data = json.loads(text)
+            data = parse_json(text)
         except json.JSONDecodeError:
             # Plain text frame — treat as content delta
             return AgentResponseChunk(
@@ -288,9 +305,9 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
         # Extract content
         content = data.get(self._content_field, "")
         if isinstance(content, dict):
-            content = json.dumps(content)
+            content = json.dumps(bounded_reply(content))
         elif not isinstance(content, str):
-            content = str(content) if content else ""
+            content = str(bounded_reply(content)) if content else ""
 
         # Check if this is the final frame
         msg_type = data.get(self._type_field, "")
@@ -305,6 +322,7 @@ class WebSocketProtocolHandler(BaseProtocolHandler):
                 "name": raw_tool_call.get("name", ""),
                 "arguments": raw_tool_call.get("arguments", ""),
             }
+            with_flat(tool_call_delta, raw_tool_call)
 
         # Collect metadata
         metadata: dict[str, Any] = {"protocol": "websocket"}

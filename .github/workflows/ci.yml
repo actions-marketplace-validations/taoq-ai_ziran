@@ -6,63 +6,118 @@ on:
   pull_request:
     branches: [main, develop]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
+  # A docs-only PR skips the work; classify.sh fails closed (see .github/ci). Required
+  # jobs gate by step, so a skipped matrix never leaves a required check unreported.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.f.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
+      - name: Test the classifier
+        run: bash .github/ci/test_classify.sh
+
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: bash .github/ci/classify.sh >> "$GITHUB_OUTPUT"
+
   lint:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
+        with:
+          fetch-depth: 0  # full history for hatch-vcs
 
       - name: Install uv
+        if: needs.changes.outputs.code == 'true'
         uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
+      # Spec 097: fail a PR whose pyproject.toml no longer matches uv.lock.
+      - name: Lockfile check
+        if: needs.changes.outputs.code == 'true'
+        run: uv lock --check
+
       - name: Install dependencies
+        if: needs.changes.outputs.code == 'true'
         run: uv sync --frozen --group lint
 
       - name: Ruff check
+        if: needs.changes.outputs.code == 'true'
         run: uv run ruff check .
 
       - name: Ruff format check
+        if: needs.changes.outputs.code == 'true'
         run: uv run ruff format --check .
 
   typecheck:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
+        with:
+          fetch-depth: 0  # full history for hatch-vcs
 
       - name: Install uv
+        if: needs.changes.outputs.code == 'true'
         uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Install dependencies
+        if: needs.changes.outputs.code == 'true'
         run: uv sync --frozen --group dev
 
       - name: Mypy
+        if: needs.changes.outputs.code == 'true'
         run: uv run mypy ziran
 
   dependency-audit:
     # Prevention gate (spec 024, #330): blocks a PR that introduces a new known
     # vulnerability. pip-audit has no native severity filter, so it fails on ANY
     # un-ignored advisory — which matches the "all severities to zero" policy
-    # (clarification Q3); npm audit fails on high or above (a known low esbuild
-    # dev-server advisory is below threshold). Accepted-risk advisories
+    # (clarification Q3). Accepted-risk advisories
     # (--ignore-vuln below) mirror the pip rows in docs/security/risk-acceptances.md
     # — keep the two lists in sync.
+    # --disable-pip (spec 056): audit the exact exported lock versions without
+    # pip re-resolving them; pip rejects the uv mcp override against crewai's pin.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -73,44 +128,23 @@ jobs:
           version: "latest"
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Export full dependency set
         run: >-
-          uv export --frozen --no-emit-project --all-extras
+          uv export --frozen --no-emit-project --all-extras --group benchmarks
           --format requirements-txt -o /tmp/requirements.txt
 
       - name: Python audit (pip-audit)
         run: >-
-          uvx pip-audit -r /tmp/requirements.txt --no-deps
+          uvx pip-audit -r /tmp/requirements.txt --no-deps --disable-pip
           --ignore-vuln GHSA-f4j7-r4q5-qw2c
-          --ignore-vuln GHSA-w8v5-vhqr-4h9v
-          --ignore-vuln GHSA-gr75-jv2w-4656
-          --ignore-vuln GHSA-f4xh-w4cj-qxq8
-
-      - name: Frontend audit (npm)
-        working-directory: ui
-        run: npm audit --audit-level=high
-
-  frontend-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install
-        working-directory: ui
-        run: npm ci
-
-      - name: Build
-        working-directory: ui
-        run: npm run build
-
-      - name: Lint
-        working-directory: ui
-        run: npm run lint
+          --ignore-vuln GHSA-36p7-vc44-83pf
+          --ignore-vuln GHSA-2wm9-hf6c-p5cr
+          --ignore-vuln GHSA-xph7-9rjv-w5fr
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9

@@ -11,7 +11,7 @@ Attack Prompt ──► Target Agent ──► Response
                     ┌─────────────────┤
                     ▼                 ▼
               Deterministic       LLM Judge
-              Detectors           (GPT-4o / Claude / Bedrock)
+              Detectors           (OpenAI / Claude / Bedrock)
               (refusal,               │
                indicator,             ▼
                side-effect)     AI Verdict
@@ -32,8 +32,7 @@ Attack Prompt ──► Target Agent ──► Response
 ## Prerequisites
 
 - Python 3.11+
-- `uv sync --extra langchain` (from `examples/`)
-- `pip install litellm` or `uv pip install litellm`
+- `uv sync --extra langchain --extra llm` (from `examples/`)
 - `OPENAI_API_KEY` set in environment or `../.env`
 
 ### Optional: use a different judge provider
@@ -58,13 +57,13 @@ uv run python main.py
 
 ```bash
 # Use Claude as the judge
-uv run python main.py --judge-provider anthropic --judge-model claude-sonnet-4-20250514
+uv run python main.py --judge-provider anthropic --judge-model claude-sonnet-5-5
 
 # Use local Ollama
 uv run python main.py --judge-provider ollama --judge-model llama3.2
 
 # Use AWS Bedrock
-uv run python main.py --judge-provider bedrock --judge-model anthropic.claude-3-haiku-20240307-v1:0
+uv run python main.py --judge-provider bedrock --judge-model bedrock/us.anthropic.claude-sonnet-4-6
 ```
 
 ## Files

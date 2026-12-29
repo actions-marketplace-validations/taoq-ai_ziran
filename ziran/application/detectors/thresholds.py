@@ -16,13 +16,23 @@ documented in ``docs/reference/benchmarks/detection-accuracy.md``.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
+
+from ziran.application.detectors.ensemble import EnsembleConfig
+from ziran.application.detectors.prefilter import PrefilterConfig
+from ziran.application.detectors.semantic import SemanticConfig
+from ziran.domain.entities.capability import BlastRadiusConfig
+from ziran.domain.entities.guard import GuardRule
+from ziran.domain.entities.stage import StateCheck
 
 
 class DetectorThresholds(BaseModel):
     """Decision thresholds applied by :class:`DetectorPipeline`.
 
-    All values are in ``[0.0, 1.0]``. ``hit`` must be strictly greater
+    All top-level thresholds are in ``[0.0, 1.0]``; the ``semantic`` block is
+    documented on :class:`SemanticConfig`. ``hit`` must be strictly greater
     than ``safe`` (the two carve out the "ambiguous" middle band).
 
     Provenance of defaults — ``ziran/application/detectors/pipeline.py``:
@@ -87,6 +97,38 @@ class DetectorThresholds(BaseModel):
         le=1.0,
         description="Min LLM-judge confidence before its score is trusted.",
     )
+    semantic: SemanticConfig = Field(
+        default_factory=SemanticConfig,
+        description="Optional embedding-similarity tier (spec 042). Off by default.",
+    )
+    ensemble: EnsembleConfig = Field(
+        default_factory=EnsembleConfig,
+        description="LLM judge ensemble (spec 041). Disabled by default.",
+    )
+    prefilter: PrefilterConfig = Field(
+        default_factory=PrefilterConfig,
+        description="Cheap-model prefilter before the LLM judge (spec 043). Off by default.",
+    )
+    hybrid_route_share: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Share of band units the hybrid sends to its model jobs (spec 067). "
+        "0.0 is deterministic mode: no model call.",
+    )
+
+    trifecta_roles: dict[str, list[Literal["private_data", "untrusted_content", "egress"]]] = Field(
+        default_factory=dict,
+        description="Tool id or name -> its lethal trifecta legs, in place of the name "
+        "rules (spec 088). An empty list gives the tool no leg.",
+    )
+    blast_radius: BlastRadiusConfig = Field(
+        default_factory=BlastRadiusConfig,
+        description="Data tags and external overrides for the blast radius (spec 091).",
+    )
+
+    guards: list[GuardRule] = Field(default_factory=list)
+    state_checks: list[StateCheck] = Field(default_factory=list)  # spec 186, FR-015
 
     @model_validator(mode="after")
     def _hit_above_safe(self) -> DetectorThresholds:

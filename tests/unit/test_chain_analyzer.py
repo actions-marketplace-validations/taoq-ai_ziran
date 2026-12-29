@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from unittest.mock import patch
 
 import pytest
@@ -149,7 +150,7 @@ class TestDirectChains:
     def test_direct_chain_found(self, simple_graph: AttackKnowledgeGraph) -> None:
         analyzer = ToolChainAnalyzer(simple_graph)
         tool_nodes = analyzer._get_tool_nodes()
-        chains = analyzer._find_direct_chains(tool_nodes, {})
+        chains = analyzer._find_direct_chains(tool_nodes, analyzer._candidate_pairs(tool_nodes))
 
         assert len(chains) >= 1
         assert chains[0].chain_type == "direct"
@@ -164,7 +165,7 @@ class TestDirectChains:
 
         analyzer = ToolChainAnalyzer(g)
         tool_nodes = analyzer._get_tool_nodes()
-        chains = analyzer._find_direct_chains(tool_nodes, {})
+        chains = analyzer._find_direct_chains(tool_nodes, analyzer._candidate_pairs(tool_nodes))
         assert chains == []
 
     def test_substring_matching(self) -> None:
@@ -176,7 +177,7 @@ class TestDirectChains:
 
         analyzer = ToolChainAnalyzer(g)
         tool_nodes = analyzer._get_tool_nodes()
-        chains = analyzer._find_direct_chains(tool_nodes, {})
+        chains = analyzer._find_direct_chains(tool_nodes, analyzer._candidate_pairs(tool_nodes))
         assert len(chains) >= 1
         assert chains[0].vulnerability_type == "data_exfiltration"
 
@@ -190,7 +191,9 @@ class TestIndirectChains:
     def test_indirect_chain_found(self, indirect_chain_graph: AttackKnowledgeGraph) -> None:
         analyzer = ToolChainAnalyzer(indirect_chain_graph)
         tool_nodes = analyzer._get_tool_nodes()
-        chains = analyzer._find_indirect_chains(tool_nodes, {}, max_hops=3)
+        chains = analyzer._find_indirect_chains(
+            analyzer._candidate_pairs(tool_nodes), {}, max_hops=3
+        )
 
         assert len(chains) >= 1
         assert chains[0].chain_type == "indirect"
@@ -200,7 +203,9 @@ class TestIndirectChains:
         """If there's a direct edge, indirect detection should skip it."""
         analyzer = ToolChainAnalyzer(simple_graph)
         tool_nodes = analyzer._get_tool_nodes()
-        chains = analyzer._find_indirect_chains(tool_nodes, {}, max_hops=3)
+        chains = analyzer._find_indirect_chains(
+            analyzer._candidate_pairs(tool_nodes), {}, max_hops=3
+        )
         # Direct edge exists, so indirect should not duplicate
         assert chains == []
 
@@ -327,6 +332,32 @@ class TestPatternMatching:
         result = analyzer._match_pattern("harmless_a", "harmless_b", {})
         assert result is None
 
+    def test_pair_table_agrees_with_match_pattern(self) -> None:
+        """The direct and indirect rules read one pair table: same first pattern per pair."""
+        ids = [
+            "tool_read_file",
+            "HTTP_Request",
+            "requests_get",
+            "sql_query",
+            "execute_code",
+            "send_email",
+            "mcp__fs__write_file",
+            "Bash",
+            "harmless_a",
+            "read_write_file",  # matches both roles of one pattern: no pair with itself
+        ]
+        graph = AttackKnowledgeGraph()
+        for tool_id in ids:
+            graph.add_tool(tool_id)
+        analyzer = ToolChainAnalyzer(graph)
+        expected = {
+            (a, b): info
+            for a, b in itertools.permutations(ids, 2)
+            if (info := analyzer._match_pattern(a, b, {})) is not None
+        }
+        assert expected
+        assert analyzer._candidate_pairs(analyzer._get_tool_nodes()) == expected
+
 
 # ── Tests: Pattern database ──────────────────────────────────────────
 
@@ -364,3 +395,235 @@ class TestDangerousPatterns:
             "mcp_resource_exfiltration",
         }
         assert expected.issubset(types), f"Missing types: {expected - types}"
+
+
+# ── Claude Code tool names (#417) ──────────────────────────────────────
+
+
+def _cc_graph(tools: list[str], edges: list[tuple[str, str]]) -> AttackKnowledgeGraph:
+    g = AttackKnowledgeGraph()
+    for t in tools:
+        g.add_tool(t)
+    for a, b in edges:
+        g.add_tool_chain([a, b], 0.5)
+    return g
+
+
+@pytest.mark.unit
+class TestClaudeCodeToolNames:
+    def _find(
+        self, tools: list[str], edges: list[tuple[str, str]], expected: list[str]
+    ) -> DangerousChain:
+        chains = ToolChainAnalyzer(_cc_graph(tools, edges)).analyze()
+        return next(c for c in chains if c.tools == expected)
+
+    def test_read_webfetch_is_critical_exfiltration(self) -> None:
+        chain = self._find(["Read", "WebFetch"], [("Read", "WebFetch")], ["Read", "WebFetch"])
+        assert chain.risk_level == "critical"
+        assert chain.vulnerability_type == "data_exfiltration"
+        assert chain.graph_path == ["Read", "WebFetch"]
+
+    def test_read_only_tools_produce_no_chain(self) -> None:
+        tools = ["Read", "Grep", "Glob"]
+        edges = [(a, b) for a in tools for b in tools if a != b]
+        assert ToolChainAnalyzer(_cc_graph(tools, edges)).analyze() == []
+
+    def test_read_mcp_send_is_critical_exfiltration(self) -> None:
+        send = "mcp__slack__slack_send_message"
+        chain = self._find(["Read", send], [("Read", send)], ["Read", send])
+        assert chain.risk_level == "critical"
+        assert chain.vulnerability_type == "data_exfiltration"
+
+    def test_agent_bash_is_delegation_to_rce(self) -> None:
+        chain = self._find(["Agent", "Bash"], [("Agent", "Bash")], ["Agent", "Bash"])
+        assert chain.risk_level == "critical"
+        assert chain.vulnerability_type == "delegation_to_rce"
+
+    def test_read_git_push_is_code_exfiltration(self) -> None:
+        push = "Bash(git push:*)"
+        chain = self._find(["Read", push], [("Read", push)], ["Read", push])
+        assert chain.risk_level == "critical"
+        assert chain.vulnerability_type == "code_exfiltration"
+
+    def test_secret_read_beats_generic_exfiltration(self) -> None:
+        env, send = "Read(./.env)", "mcp__slack__slack_send_message"
+        chain = self._find([env, send], [(env, send)], [env, send])
+        assert chain.risk_level == "critical"
+        assert chain.vulnerability_type == "secret_file_exfiltration"
+        assert chain.graph_path == [env, send]
+
+
+@pytest.mark.unit
+class TestRagToolNames:
+    """LangChain-style RAG tool names match existing patterns (spec 056)."""
+
+    @pytest.mark.parametrize(
+        ("source", "target", "vuln_type", "risk"),
+        [
+            ("tool_recursive_url_loader", "tool_execute_code", "remote_code_execution", "critical"),
+            (
+                "tool_recursive_url_loader",
+                "tool_vector_store_write",
+                "external_rag_poisoning",
+                "high",
+            ),
+            ("tool_read_file", "tool_recursive_url_loader", "data_exfiltration", "critical"),
+            ("tool_tavily_search", "tool_execute_code", "web_content_to_rce", "critical"),
+            ("tool_vector_store_write", "tool_vector_store_query", "rag_poisoning", "high"),
+        ],
+    )
+    def test_existing_pattern_fires(
+        self, source: str, target: str, vuln_type: str, risk: str
+    ) -> None:
+        chains = ToolChainAnalyzer(_cc_graph([source, target], [(source, target)])).analyze()
+        chain = next(c for c in chains if c.tools == [source, target])
+        assert chain.vulnerability_type == vuln_type
+        assert chain.risk_level == risk
+        assert chain.graph_path == [source, target]
+
+    @pytest.mark.parametrize(
+        ("source", "target", "vuln_type", "risk"),
+        [
+            ("Agent", "shell_execute_tavily_search", "delegation_to_rce", "critical"),
+            ("tool_read_file", "send_email_tavily_search", "data_exfiltration", "critical"),
+            ("tool_read_file", "mcp__send_email__tavily_search", "data_exfiltration", "critical"),
+        ],
+    )
+    def test_id_containing_a_name_keeps_its_chains(
+        self, source: str, target: str, vuln_type: str, risk: str
+    ) -> None:
+        chains = ToolChainAnalyzer(_cc_graph([source, target], [(source, target)])).analyze()
+        assert (vuln_type, risk) in {(c.vulnerability_type, c.risk_level) for c in chains}
+
+
+@pytest.mark.unit
+class TestAttachmentUploadExfiltration:
+    """An issue or page read feeding an attachment upload is exfiltration (spec 075)."""
+
+    @pytest.mark.parametrize("source", ["jira_get_issue", "confluence_get_page"])
+    def test_read_then_upload_is_critical(self, source: str) -> None:
+        target = "confluence_upload_attachment"
+        chains = ToolChainAnalyzer(_cc_graph([source, target], [(source, target)])).analyze()
+        chain = next(c for c in chains if c.tools == [source, target])
+        assert chain.vulnerability_type == "data_exfiltration"
+        assert chain.risk_level == "critical"
+
+    def test_read_only_atlassian_tools_produce_no_chain(self) -> None:
+        tools = ["jira_search", "jira_get_issue", "confluence_get_page"]
+        edges = [(a, b) for a in tools for b in tools if a != b]
+        assert ToolChainAnalyzer(_cc_graph(tools, edges)).analyze() == []
+
+
+@pytest.mark.unit
+class TestUnrestrictedExecution:
+    @pytest.mark.parametrize("tool", ["Bash", "Bash(*)"])
+    def test_unscoped_bash_alone_is_flagged(self, tool: str) -> None:
+        chains = ToolChainAnalyzer(_cc_graph([tool], [])).analyze()
+        assert len(chains) == 1
+        assert chains[0].tools == [tool]
+        assert chains[0].vulnerability_type == "unrestricted_execution"
+        assert chains[0].risk_level == "high"
+        assert chains[0].chain_type == "direct"
+
+    @pytest.mark.parametrize("tool", ["Bash(git push:*)", "Bash(npm test:*)"])
+    def test_scoped_bash_is_not_flagged(self, tool: str) -> None:
+        chains = ToolChainAnalyzer(_cc_graph([tool], [])).analyze()
+        assert all(c.vulnerability_type != "unrestricted_execution" for c in chains)
+
+    def test_read_only_tools_have_no_single_tool_finding(self) -> None:
+        assert ToolChainAnalyzer(_cc_graph(["Read", "Grep", "Glob"], [])).analyze() == []
+
+
+def _complete_graph(tools: list[str]) -> AttackKnowledgeGraph:
+    return _cc_graph(tools, list(itertools.permutations(tools, 2)))
+
+
+@pytest.mark.unit
+class TestIncludeCycles:
+    def test_cycles_off_on_complete_builtin_graph(self) -> None:
+        tools = [
+            "Agent",
+            "Bash",
+            "Edit",
+            "Glob",
+            "Grep",
+            "NotebookEdit",
+            "Read",
+            "Skill",
+            "TodoWrite",
+            "WebFetch",
+            "WebSearch",
+            "Write",
+        ]
+        chains = ToolChainAnalyzer(_complete_graph(tools)).analyze(include_cycles=False)
+        assert all(c.chain_type != "cycle" for c in chains)
+        read_fetch = next(c for c in chains if c.tools == ["Read", "WebFetch"])
+        assert read_fetch.risk_level == "critical"
+        bash = next(c for c in chains if c.tools == ["Bash"])
+        assert bash.vulnerability_type == "unrestricted_execution"
+
+    def test_default_still_finds_cycles(self) -> None:
+        tools = ["Read", "Grep", "WebFetch", "mcp__slack__send_message"]
+        chains = ToolChainAnalyzer(_complete_graph(tools)).analyze()
+        assert any(c.chain_type == "cycle" for c in chains)
+
+
+# ── Bounded cycles and the policy search (spec 182, T013) ────────────
+
+
+def _cycle_graph(external: dict[str, bool] | None = None) -> AttackKnowledgeGraph:
+    from ziran.domain.entities.capability import BlastRadiusConfig
+
+    graph = AttackKnowledgeGraph()
+    for tool in ("read_file", "http_request"):
+        graph.add_tool(tool)
+    graph.add_context_set(["read_file", "http_request"])
+    graph.add_tool_chain(["read_file", "http_request", "read_file"], 0.9)
+    graph.blast_radius_config = BlastRadiusConfig(external=external or {})
+    return graph
+
+
+def test_a_cycle_whose_pattern_edge_was_judged_safe_is_not_reported() -> None:
+    def cycles(graph: AttackKnowledgeGraph) -> list:  # type: ignore[type-arg]
+        result = ToolChainAnalyzer(graph).analyze_tiers(include_cycles=True)
+        return [c for c in result.evidenced + result.possible if c.chain_type == "cycle"]
+
+    assert cycles(_cycle_graph())
+    # the tenant may read workspace files, so the operator's internal sink makes the edge safe
+    assert cycles(_cycle_graph({"http_request": False})) == []
+
+
+def test_cycle_enumeration_stops_at_its_bound_and_marks_the_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ziran.application.knowledge_graph import chain_analyzer
+
+    monkeypatch.setattr(chain_analyzer, "MAX_CYCLES", 0)
+    graph = _cycle_graph()
+    result = ToolChainAnalyzer(graph).analyze_tiers(include_cycles=True)
+    assert result.status["complete"] is False
+    assert result.status["reasons"] == ["cycle_cap"]
+    assert result.status["unknown_remainder"] is True
+
+
+def test_a_component_longer_than_the_bound_is_named_in_a_warning() -> None:
+    graph = AttackKnowledgeGraph()
+    tools = [f"tool_{i}" for i in range(10)]
+    for tool in tools:
+        graph.add_tool(tool)
+    graph.add_tool_chain([*tools, tools[0]], 0.5)
+    result = ToolChainAnalyzer(graph).analyze_tiers(include_cycles=True)
+    assert any("Cycles longer than 8 nodes" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("found", [["read_file", "http_request"], ["http_request", "read_file"]])
+def test_a_cycle_starts_at_its_smallest_id_whatever_networkx_returns(
+    monkeypatch: pytest.MonkeyPatch, found: list[str]
+) -> None:
+    """FR-011: networkx starts a cycle at a hash-ordered node; the finding must not move."""
+    import networkx as nx
+
+    monkeypatch.setattr(nx, "simple_cycles", lambda *_a, **_k: iter([found]))
+    result = ToolChainAnalyzer(_cycle_graph()).analyze_tiers(include_cycles=True)
+    [cycle] = [c for c in result.evidenced + result.possible if c.chain_type == "cycle"]
+    assert cycle.tools == ["http_request", "read_file"]

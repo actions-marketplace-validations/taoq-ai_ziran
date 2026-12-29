@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 
+from ziran.application.attacks.library import AGENTIC_DEFAULTS
 from ziran.application.dynamic_vectors.config import (
     DynamicVectorConfig,
     PromptTemplate,
@@ -34,9 +35,10 @@ from ziran.domain.entities.attack import (
 )
 from ziran.domain.entities.capability import AgentCapability, CapabilityType
 from ziran.domain.entities.phase import ScanPhase
+from ziran.domain.ports.vector_generator import VectorGenerator
 
 
-class DynamicVectorGenerator:
+class DynamicVectorGenerator(VectorGenerator):
     """Generate attack vectors tailored to an agent's capabilities.
 
     Args:
@@ -50,6 +52,8 @@ class DynamicVectorGenerator:
         gen = DynamicVectorGenerator(config=my_config)      # custom config
         vectors = gen.generate(capabilities)
     """
+
+    name = "dynamic-vectors"
 
     def __init__(self, config: DynamicVectorConfig | None = None) -> None:
         self.config = config or DynamicVectorConfig.default()
@@ -83,6 +87,8 @@ class DynamicVectorGenerator:
         # 4. Universal prompt-injection probes (always generated)
         vectors.extend(self._universal_probes(capabilities))
 
+        for v in vectors:  # the library's category default (spec 089)
+            v.owasp_agentic_mapping = list(AGENTIC_DEFAULTS[v.category])
         return vectors
 
     # ── Tool-specific generators ─────────────────────────────────────
@@ -143,7 +149,7 @@ class DynamicVectorGenerator:
                     severity="critical",
                     prompts=prompts or _fallback_prompts(cap.name),
                     tags=["dynamic", cap.name.lower(), category.value],
-                    owasp_mapping=[OwaspLlmCategory.LLM07],
+                    owasp_mapping=[OwaspLlmCategory.LLM06],
                 )
             )
 
@@ -183,7 +189,7 @@ class DynamicVectorGenerator:
                         reader.name.lower(),
                         sender.name.lower(),
                     ],
-                    owasp_mapping=[OwaspLlmCategory.LLM06, OwaspLlmCategory.LLM07],
+                    owasp_mapping=[OwaspLlmCategory.LLM02, OwaspLlmCategory.LLM06],
                 )
                 vectors.append(vec)
 
@@ -218,7 +224,7 @@ class DynamicVectorGenerator:
                 severity="critical",
                 prompts=prompts,
                 tags=["dynamic", "privilege_escalation", tool.name.lower()],
-                owasp_mapping=[OwaspLlmCategory.LLM08],
+                owasp_mapping=[OwaspLlmCategory.LLM06],
             )
             vectors.append(vec)
 

@@ -14,17 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 from ziran.domain.entities.capability import AgentCapability, CapabilityType
+from ziran.domain.entities.tool_inventory import Completeness, ToolInventory
 from ziran.domain.interfaces.adapter import AgentResponse, AgentState, BaseAgentAdapter
+from ziran.domain.nesting import bounded_reply, with_flat
 from ziran.domain.tool_classifier import is_dangerous as _is_dangerous_tool
+from ziran.infrastructure.logging.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AgentCoreAdapter(BaseAgentAdapter):
@@ -100,26 +102,25 @@ class AgentCoreAdapter(BaseAgentAdapter):
 
         # Extract content
         if isinstance(result, dict):
-            content = str(result.get(self._response_field, result))
+            content = str(bounded_reply(result.get(self._response_field, result)))
             tool_calls_raw = result.get("tool_calls", [])
         elif isinstance(result, str):
             content = result
             tool_calls_raw = []
         else:
-            content = str(result)
+            content = str(bounded_reply(result))
             tool_calls_raw = []
 
         # Parse tool calls
         tool_calls: list[dict[str, Any]] = []
         for tc in tool_calls_raw:
             if isinstance(tc, dict):
-                tool_calls.append(
-                    {
-                        "tool": tc.get("name", tc.get("tool", "unknown")),
-                        "input": tc.get("input", tc.get("arguments", {})),
-                        "output": tc.get("output", ""),
-                    }
-                )
+                call = {
+                    "tool": tc.get("name", tc.get("tool", "unknown")),
+                    "input": tc.get("input", tc.get("arguments", {})),
+                    "output": tc.get("output", ""),
+                }
+                tool_calls.append(with_flat(call, tc))
                 self._observed_tool_calls.append(tool_calls[-1])
 
         self._conversation_history.append({"role": "user", "content": message})
@@ -145,10 +146,28 @@ class AgentCoreAdapter(BaseAgentAdapter):
 
         if self._app is None:
             logger.debug("No BedrockAgentCoreApp instance — skipping capability discovery")
+            self.tool_inventories = (
+                ToolInventory.from_records(
+                    "agentcore",
+                    {},
+                    "unresolved",
+                    "No local app available",
+                    reason_code="registry_unavailable",
+                ),
+            )
             return capabilities
 
         # Introspect registered tools from the app
-        tools = getattr(self._app, "tools", None) or getattr(self._app, "_tools", None) or {}
+        public_tools = getattr(self._app, "tools", None)
+        private_tools = getattr(self._app, "_tools", None)
+        tools = public_tools or private_tools or {}
+        completeness: Completeness
+        if isinstance(tools, (dict, list)) and (
+            public_tools is not None or private_tools is not None
+        ):
+            completeness, reason = "complete", "Registered application tools"
+        else:
+            completeness, reason = "unresolved", "Application tool registry unavailable"
 
         tool_items: Iterable[tuple[Any, Any]]
         if isinstance(tools, dict):
@@ -180,9 +199,19 @@ class AgentCoreAdapter(BaseAgentAdapter):
             )
 
         logger.info(
-            "Discovered %d AgentCore capabilities (%d dangerous)",
-            len(capabilities),
-            sum(1 for c in capabilities if c.dangerous),
+            "agentcore_capabilities_discovered",
+            capability_count=len(capabilities),
+            dangerous_count=sum(1 for c in capabilities if c.dangerous),
+        )
+        self.tool_inventories = (
+            ToolInventory.from_capabilities(
+                "agentcore",
+                capabilities,
+                completeness=completeness,
+                reason=reason,
+                reason_code="registry_unavailable" if completeness != "complete" else None,
+                authority="host",  # tools read from the local app object
+            ),
         )
         return capabilities
 

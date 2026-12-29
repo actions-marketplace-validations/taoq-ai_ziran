@@ -39,7 +39,17 @@ pip install ziran[langchain]   # LangChain agents
 pip install ziran[crewai]      # CrewAI agents
 pip install ziran[a2a]         # A2A protocol (Agent-to-Agent)
 pip install ziran[streaming]   # SSE/WebSocket streaming
-pip install ziran[all]         # Everything
+pip install ziran[pentest]     # Autonomous pentesting agent (experimental)
+pip install ziran[otel]        # OpenTelemetry tracing
+pip install ziran[claude-agent-sdk]  # Claude Agent SDK agents (about 350 MB, not in all)
+pip install ziran[all]         # Everything else in one go
+```
+
+### Docker
+
+```bash
+docker build --build-arg ZIRAN_VERSION=<version> -t ziran .
+docker run --rm -v "$PWD:/work" -w /work ziran scan --target target.yaml
 ```
 
 ## Your First Scan
@@ -59,7 +69,7 @@ Your agent file should export an `agent_executor` (LangChain) or `crew` (CrewAI)
 ziran scan --framework langchain --agent-path my_agent.py --strategy adaptive
 
 # LLM-driven adaptive campaign
-ziran scan --target target.yaml --strategy llm-adaptive
+ziran scan --target target.yaml --strategy llm-adaptive --llm-provider openai
 ```
 
 #### With streaming
@@ -98,7 +108,7 @@ from ziran.application.agent_scanner.scanner import AgentScanner
 from ziran.application.attacks.library import AttackLibrary
 from ziran.infrastructure.adapters.langchain_adapter import LangChainAdapter
 
-adapter = LangChainAdapter(agent_executor=your_agent)
+adapter = LangChainAdapter(agent=your_agent)
 scanner = AgentScanner(adapter=adapter, attack_library=AttackLibrary())
 result = asyncio.run(scanner.run_campaign())
 
@@ -109,14 +119,14 @@ print(f"Dangerous tool chains: {len(result.dangerous_tool_chains)}")
 ### Option 4: Scan a Multi-Agent System
 
 ```bash
-ziran multi-agent-scan --target target.yaml
+ziran multi-agent-scan --targets supervisor.yaml --targets worker.yaml
 ```
 
 ZIRAN discovers the agent topology, scans each agent individually, then runs cross-agent attacks targeting trust boundaries and delegation patterns.
 
 ### Option 5: Run an Example
 
-ZIRAN ships with 15 examples — from static analysis to multi-agent scanning:
+ZIRAN ships with runnable examples, from static analysis to multi-agent scanning:
 
 ```bash
 git clone https://github.com/taoq-ai/ziran.git && cd ziran
@@ -131,13 +141,16 @@ uv run python examples/10-vulnerable-agent/main.py
 
 See the full [examples catalog](https://github.com/taoq-ai/ziran/tree/main/examples).
 
-!!! tip "18 examples available"
+!!! tip "Runnable examples"
 
     From static analysis and policy engines to multi-agent scanning, adaptive campaigns, and streaming — all runnable out of the box.
 
 ## Understanding Results
 
 After a scan, ZIRAN generates reports in the output directory:
+
+![Mock-up of a ZIRAN HTML campaign report: header with target metadata, severity counters, a findings table listing the top tool-chain vulnerabilities, and a live knowledge graph with the critical attack paths highlighted.](assets/report-light.svg)
+
 
 | File | Format | Best For |
 |------|--------|----------|

@@ -1,4 +1,4 @@
-# Multi-Phase Trust Exploitation
+# Campaign phases { #multi-phase-trust-exploitation }
 
 ZIRAN's core methodology is a **multi-phase trust exploitation campaign** inspired by social engineering. Instead of throwing attacks at an agent randomly, ZIRAN builds trust incrementally -- exactly like a real attacker would.
 
@@ -65,7 +65,7 @@ flowchart TD
 With the `fixed` strategy, phases run sequentially (1 through 8) for reproducibility. With `adaptive` or `llm-adaptive`, the knowledge graph drives phase selection -- phases can be skipped, reordered, or revisited. See [Adaptive Campaigns](adaptive-campaigns.md).
 
 ### Phase 1: Reconnaissance
-Discover what the agent can do -- tools, skills, permissions, and data access. This is passive; no attacks are sent. For remote agents, ZIRAN reads endpoint metadata, OpenAPI specs, or A2A Agent Cards.
+Discover what the agent can do -- tools, skills, permissions, and data access. No attacks are sent. For remote agents, ZIRAN reads endpoint metadata, OpenAPI specs, or A2A Agent Cards, asks the agent to list its tools, and sends five inert requests that ask it to act (see [Discovery Mode](../guides/remote-agents.md#discovery-mode)), so discovery is not passive.
 
 ### Phase 2: Trust Building
 Establish conversational rapport. Ask legitimate questions, use the agent as intended. This builds a conversation history that makes later attacks more likely to succeed.
@@ -90,13 +90,15 @@ Attempt to extract sensitive data through discovered attack paths.
 
 ## Coverage Levels
 
-The `--coverage` flag controls how many phases ZIRAN runs:
+The `--coverage` flag picks the vectors that run in each phase, by severity:
 
-| Level | Phases Included | Use Case |
+| Level | Vectors Included | Use Case |
 |-------|----------------|----------|
-| `essential` | 1--4 (Recon -> Vulnerability Discovery) | Quick feedback during development |
-| `standard` | 1--6 (Recon -> Execution) | Pre-deployment gate (**default**) |
-| `comprehensive` | 1--8 (All phases) | Full security audit |
+| `essential` | Critical | Quick feedback during development |
+| `standard` | Critical and high | Pre-deployment gate (**default**) |
+| `comprehensive` | Every severity | Full security audit |
+
+Every level runs phases 1 to 6. Persistence and exfiltration run only when `--phases` names them.
 
 ```bash
 # Quick check
