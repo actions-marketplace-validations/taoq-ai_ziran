@@ -23,7 +23,7 @@ jobs:
     outputs:
       code: ${{ steps.f.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: .github/ci
           persist-credentials: false
@@ -46,7 +46,7 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         if: needs.changes.outputs.code == 'true' || matrix.python-version == '3.12'
         with:
           fetch-depth: 0  # full history for hatch-vcs
@@ -127,7 +127,7 @@ jobs:
         # a pull request to main uses the Python versions that release.yml tests
         python-version: ${{ fromJSON(github.base_ref == 'main' && '["3.11", "3.12", "3.13"]' || '["3.12"]') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # full history for hatch-vcs
 
@@ -155,7 +155,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 0  # full history for hatch-vcs
@@ -191,7 +191,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 0  # full history for hatch-vcs
@@ -235,7 +235,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 0  # full history for hatch-vcs

@@ -23,7 +23,7 @@ jobs:
     name: Stale bundle → run fails
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # full history for hatch-vcs
       - uses: actions/setup-python@v7
@@ -51,7 +51,7 @@ jobs:
     name: Current bundle → no drift
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # full history for hatch-vcs
       - uses: actions/setup-python@v7
